@@ -1,0 +1,87 @@
+name: FV1SDK Portability
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  sdk:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+        shared: [ON, OFF]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake python3 clang rustc
+
+      - name: Configure POSIX
+        if: runner.os != 'Windows'
+        shell: bash
+        run: >-
+          cmake -S . -B build -G Ninja
+          -DFV1SDK_BUILD_TESTS=ON
+          -DFV1SDK_BUILD_SHARED=${{ matrix.shared }}
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+
+      - name: Configure Windows/MSVC
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: >-
+          cmake -S . -B build
+          -DFV1SDK_BUILD_TESTS=ON
+          -DFV1SDK_BUILD_SHARED=${{ matrix.shared }}
+
+      - name: Build POSIX
+        if: runner.os != 'Windows'
+        run: cmake --build build --parallel 2
+
+      - name: Build Windows
+        if: runner.os == 'Windows'
+        run: cmake --build build --config RelWithDebInfo --parallel 2
+
+      - name: Test POSIX
+        if: runner.os != 'Windows'
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Test Windows
+        if: runner.os == 'Windows'
+        run: ctest --test-dir build -C RelWithDebInfo --output-on-failure
+
+      - name: Stage package POSIX
+        if: runner.os != 'Windows'
+        run: cmake --install build --prefix stage
+
+      - name: Stage package Windows
+        if: runner.os == 'Windows'
+        run: cmake --install build --config RelWithDebInfo --prefix stage
+
+      - name: Verify narrow installed surface POSIX
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          test -f stage/include/fv1/sdk.h
+          test -f stage/include/fv1/sdk_debug.h
+          test -f stage/include/fv1/sdk.hpp
+          test -f stage/include/fv1/module.modulemap
+          test ! -e stage/include/fv1/fv1.h
+          test ! -e stage/include/fv1/spinasm.hpp
+
+      - name: Verify narrow installed surface Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Test-Path stage/include/fv1/sdk.h)) { throw 'sdk.h missing' }
+          if (!(Test-Path stage/include/fv1/sdk_debug.h)) { throw 'sdk_debug.h missing' }
+          if (!(Test-Path stage/include/fv1/sdk.hpp)) { throw 'sdk.hpp missing' }
+          if (!(Test-Path stage/include/fv1/module.modulemap)) { throw 'module map missing' }
+          if (Test-Path stage/include/fv1/fv1.h) { throw 'internal fv1.h leaked' }
+          if (Test-Path stage/include/fv1/spinasm.hpp) { throw 'internal spinasm.hpp leaked' }
