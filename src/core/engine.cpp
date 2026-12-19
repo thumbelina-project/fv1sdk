@@ -83,8 +83,12 @@ inline int32_t sign_extend(uint32_t x, unsigned bits) {
     return static_cast<int32_t>((x ^ m) - m);
 }
 
+inline int64_t mul_wide(int64_t value, int32_t coefficient, unsigned frac_bits) {
+    return (value * coefficient) >> frac_bits;
+}
+
 inline int32_t mul_q(int32_t value, int32_t coefficient, unsigned frac_bits) {
-    return sat24((static_cast<int64_t>(value) * coefficient) >> frac_bits);
+    return sat24(mul_wide(value, coefficient, frac_bits));
 }
 
 inline int32_t mul_q23(int32_t a, int32_t b) {
@@ -303,6 +307,23 @@ struct fv1_engine {
 
     void acc_to_pacc() { pacc = acc; }
 
+    int32_t read_register(uint8_t reg) const {
+        // The DAC and address-pointer latches are write-only on the
+        // instruction bus. Unassigned register reads return ACC.
+        if (reg >= FV1_REG_DACL && reg <= FV1_REG_ADDR_PTR) return 0;
+        if ((reg >= 0x08u && reg <= 0x0fu) || reg == 0x13u ||
+            (reg >= 0x19u && reg <= 0x1fu)) return acc;
+        return regs[reg];
+    }
+
+    void write_register(uint8_t reg, int32_t value) {
+        // The sample and potentiometer inputs are latched by begin_sample.
+        if (reg <= FV1_REG_RMP1_RANGE ||
+            (reg >= FV1_REG_DACL && reg <= FV1_REG_ADDR_PTR) || reg >= FV1_REG0) {
+            regs[reg] = value;
+        }
+    }
+
     void begin_sample(float in_l, float in_r) {
         regs[FV1_REG_ADCL] = float_to_q23(in_l);
         regs[FV1_REG_ADCR] = float_to_q23(in_r);
@@ -397,38 +418,38 @@ struct fv1_engine {
             }
             case OP_RDAX: {
                 acc_to_pacc();
-                acc = sat24(static_cast<int64_t>(acc) + mul_q(regs[d.reg], d.a, 14));
+                acc = sat24(static_cast<int64_t>(acc) + mul_wide(read_register(d.reg), d.a, 14));
                 break;
             }
             case OP_RDFX: {
                 acc_to_pacc();
-                const int32_t r = regs[d.reg];
-                acc = sat24(static_cast<int64_t>(r) + mul_q(sat24(static_cast<int64_t>(acc) - r), d.a, 14));
+                const int32_t r = read_register(d.reg);
+                acc = sat24(static_cast<int64_t>(r) + mul_wide(static_cast<int64_t>(acc) - r, d.a, 14));
                 break;
             }
             case OP_WRAX: {
                 acc_to_pacc();
-                regs[d.reg] = acc;
+                write_register(d.reg, acc);
                 acc = mul_q(acc, d.a, 14);
                 break;
             }
             case OP_WRHX: {
                 const int32_t old_pacc = pacc;
                 acc_to_pacc();
-                regs[d.reg] = acc;
+                write_register(d.reg, acc);
                 acc = sat24(static_cast<int64_t>(mul_q(acc, d.a, 14)) + old_pacc);
                 break;
             }
             case OP_WRLX: {
                 const int32_t old_pacc = pacc;
                 acc_to_pacc();
-                regs[d.reg] = acc;
+                write_register(d.reg, acc);
                 acc = sat24(static_cast<int64_t>(old_pacc) + mul_q(sat24(static_cast<int64_t>(old_pacc) - acc), d.a, 14));
                 break;
             }
             case OP_MAXX: {
                 acc_to_pacc();
-                const int32_t scaled = mul_q(regs[d.reg], d.a, 14);
+                const int32_t scaled = mul_q(read_register(d.reg), d.a, 14);
                 const int64_t aa = std::llabs(static_cast<long long>(acc));
                 const int64_t bb = std::llabs(static_cast<long long>(scaled));
                 acc = sat24(std::max(aa, bb));
@@ -436,7 +457,7 @@ struct fv1_engine {
             }
             case OP_MULX: {
                 acc_to_pacc();
-                acc = mul_q23(acc, regs[d.reg]);
+                acc = mul_q23(acc, read_register(d.reg));
                 break;
             }
             case OP_LOG: {
@@ -462,7 +483,7 @@ struct fv1_engine {
             }
             case OP_SOF: {
                 acc_to_pacc();
-                acc = sat24(static_cast<int64_t>(mul_q(acc, d.a, 14)) + (static_cast<int64_t>(d.b) * 8192));
+                acc = sat24(mul_wide(acc, d.a, 14) + (static_cast<int64_t>(d.b) * 8192));
                 break;
             }
             case OP_AND: {
@@ -487,12 +508,14 @@ struct fv1_engine {
                 // SpinASM encodes JMP as SKP with a zero condition mask.
                 // Therefore condition==0 is an unconditional forward skip;
                 // the canonical NOP is simply that same operation with count 0.
-                bool take = (d.skip_cond == 0);
-                if (d.skip_cond & SKP_RUN) take |= !first_run;
-                if (d.skip_cond & SKP_ZRO) take |= (acc == 0);
-                if (d.skip_cond & SKP_GEZ) take |= (acc >= 0);
-                if (d.skip_cond & SKP_NEG) take |= (acc < 0);
-                if (d.skip_cond & SKP_ZRC) take |= ((acc < 0) != (pacc < 0));
+                // Every selected condition must be satisfied (hardware
+                // measurements in ndf-zz/fv1testing Bank C).
+                bool take = true;
+                if (d.skip_cond & SKP_RUN) take &= !first_run;
+                if (d.skip_cond & SKP_ZRO) take &= (acc == 0);
+                if (d.skip_cond & SKP_GEZ) take &= (acc >= 0);
+                if (d.skip_cond & SKP_NEG) take &= (acc < 0);
+                if (d.skip_cond & SKP_ZRC) take &= ((acc < 0) != (pacc < 0));
                 if (take) {
                     pc = std::min<uint32_t>(FV1_PROGRAM_WORDS, pc + static_cast<uint32_t>(d.skip_count) + 1u);
                     skipped = true;

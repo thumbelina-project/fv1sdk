@@ -55,6 +55,23 @@ project contract. It does **not** by itself prove that the contract matches undo
 
 ## Architectural state
 
+Hardware measurements published in [ndf-zz/fv1testing](https://github.com/ndf-zz/fv1testing)
+(commit `1d84db242113b672f6935ddba98cbc7634eae056`) provide additional
+instruction-level evidence. Verified in this fork on 2026-12-19:
+
+- Bank C, tests 1 and 3: SKP combines all selected conditions by logical AND.
+- Bank H, tests 5–7: SOF, RDAX and RDFX saturate after their final addition,
+  preserving intermediate guard bits.
+- Bank D, tests 5–7: DAC and ADDR_PTR latches read as zero on the instruction
+  bus. Writing the ADC input does not affect its latched value.
+- Banks E and F: unassigned register addresses read the current ACC.
+
+Register snapshots retain the individual latch state for inspection. The
+corresponding regression cases in `tests/test_instruction_contract.cpp`
+use independently documented instruction encodings and the measured
+arithmetic and access results. The test vectors do not establish silicon
+equivalence for the remaining precision and timing uncertainties.
+
 The executable contract explicitly tracks:
 
 - ACC, PACC and LR;

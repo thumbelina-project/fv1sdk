@@ -19,6 +19,8 @@ std::uint32_t enc_wrax(unsigned reg, double c) { return (q14(c) << 16u) | ((reg 
 std::uint32_t enc_mulx(unsigned reg) { return ((reg & 0x3fu) << 5u) | 0x0au; }
 std::uint32_t enc_log(double c, double d) { return (q14(c) << 16u) | (q10(d) << 5u) | 0x0bu; }
 std::uint32_t enc_exp(double c, double d) { return (q14(c) << 16u) | (q10(d) << 5u) | 0x0cu; }
+std::uint32_t enc_sof(double c, double d) { return (q14(c) << 16u) | (q10(d) << 5u) | 0x0du; }
+std::uint32_t enc_skp(unsigned flags, unsigned count) { return (flags << 27u) | (count << 21u) | 0x11u; }
 constexpr std::uint32_t enc_clr() { return 0x0eu; }
 
 std::array<std::uint32_t, FV1_PROGRAM_WORDS> program(std::initializer_list<std::uint32_t> code) {
@@ -89,6 +91,64 @@ void test_log_exp_documented_scaling() {
     });
     near(run_left(words, 0.25f, 0.0f), 0.25, 8.0 / (1u << 23), "LOG/EXP /16 reciprocal scaling");
 }
+
+// Physical FV-1 observations: ndf-zz/fv1testing, Bank C (1 and 3),
+// Bank H (5-7) and Bank D (5-7), commit 1d84db242113b672f6935ddba98cbc7634eae056.
+void test_hardware_skip_conditions() {
+    for (unsigned flags : {0x1fu, 0x05u, 0x03u}) {
+        const auto words = program({
+            enc_rdax(FV1_REG_ADCL, 1.0), enc_skp(flags, 1), enc_wrax(FV1_REG_DACL, 0.0),
+        });
+        for (float input : {-0.25f, 0.25f}) {
+            near(run_left(words, input, 0.0f), input, 1.0 / (1u << 23), "all SKP flags must hold");
+        }
+    }
+    const auto zero_and_nonnegative = program({
+        enc_rdax(FV1_REG_ADCL, 1.0), enc_skp(0x06u, 1), enc_sof(0.0, 0.5), enc_wrax(FV1_REG_DACL, 0.0),
+    });
+    near(run_left(zero_and_nonnegative, 0.0f, 0.0f), 0.0, 0.0, "ZRO|GEZ skips zero");
+    near(run_left(zero_and_nonnegative, 0.25f, 0.0f), 0.5, 0.0, "ZRO|GEZ does not skip positive");
+}
+
+void test_hardware_guard_bits() {
+    const auto sof = program({
+        enc_rdax(FV1_REG_ADCL, 1.0), enc_sof(-2.0, -1.0), enc_wrax(FV1_REG_DACL, 0.0),
+    });
+    near(run_left(sof, -0.75f, 0.0f), 0.5, 0.0, "SOF saturates after offset");
+    const auto rdax = program({
+        enc_rdax(FV1_REG_ADCL, 1.0), enc_wrax(FV1_REG0, 0.0),
+        enc_sof(0.0, 0.5), enc_rdax(FV1_REG0, -2.0), enc_wrax(FV1_REG_DACL, 0.0),
+    });
+    near(run_left(rdax, 0.75f, 0.0f), -1.0, 0.0, "RDAX saturates after accumulate");
+    const auto rdfx = program({
+        enc_rdax(FV1_REG_ADCL, 1.0), enc_wrax(FV1_REG0, 0.0),
+        enc_sof(0.0, -0.5), enc_rdfx(FV1_REG0, 0.75), enc_wrax(FV1_REG_DACL, 0.0),
+    });
+    near(run_left(rdfx, 0.75f, 0.0f), -0.1875, 0.0, "RDFX retains guard bits in difference");
+}
+
+void test_hardware_register_access() {
+    for (unsigned reg : {FV1_REG_DACR, FV1_REG_ADDR_PTR}) {
+        const auto words = program({
+            enc_rdax(FV1_REG_ADCL, 1.0), enc_wrax(reg, 0.0),
+            enc_rdax(reg, 1.0), enc_wrax(FV1_REG_DACL, 0.0),
+        });
+        near(run_left(words, 0.5f, 0.0f), 0.0, 0.0, "write-only register reads zero");
+    }
+    const auto adc = program({
+        enc_rdax(FV1_REG_ADCR, 1.0), enc_wrax(FV1_REG_ADCL, 0.0),
+        enc_rdax(FV1_REG_ADCL, 1.0), enc_wrax(FV1_REG_DACL, 0.0),
+    });
+    near(run_left(adc, 0.25f, 0.75f), 0.25, 0.0, "ADC latch is read-only");
+    // Bank E/F: undocumented register indices return ACC, rather than a
+    // separate scratch word. Read them using a multiply/accumulate.
+    for (unsigned reg : {0x08u, 0x0fu, 0x13u, 0x19u, 0x1fu}) {
+        const auto words = program({
+            enc_rdax(FV1_REG_ADCL, 1.0), enc_rdax(reg, 1.0), enc_wrax(FV1_REG_DACL, 0.0),
+        });
+        near(run_left(words, 0.25f, 0.0f), 0.5, 0.0, "undocumented register reads ACC");
+    }
+}
 }
 
 int main() {
@@ -96,6 +156,9 @@ int main() {
     test_rdfx_documented_filter_form();
     test_mulx_fractional_product();
     test_log_exp_documented_scaling();
+    test_hardware_skip_conditions();
+    test_hardware_guard_bits();
+    test_hardware_register_access();
     std::cout << "Phase 5C specification-derived instruction contract tests: PASS\n";
     return 0;
 }
