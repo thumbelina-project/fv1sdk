@@ -112,8 +112,9 @@ effect-specific compatibility hack.
 | Register arithmetic coefficients | signed 16-bit field interpreted as Q-format used by SpinASM-compatible encoding | SPEC-DERIVED |
 | POT range | 9-bit control codes spanning approximately 0..0.998 | DOCUMENTED |
 | POT hysteresis | real device applies hysteresis | DOCUMENTED; exact transition behavior SILICON-PENDING |
-| Delay memory | 32K words, reduced precision relative to registers | DOCUMENTED |
-| `FV1_DELAY_REFERENCE_16` | keeps upper 16 bits of semantic Q1.23 delay samples | PROJECT ASSUMPTION |
+| Delay memory | 32K words of 14-bit compressed floating-point data, expanded to signed 24-bit values | DOCUMENTED |
+| `FV1_DELAY_FLOAT_14` | signed mantissa with implicit leading bit, amplitude-dependent truncation | DOCUMENTED / SPEC-DERIVED; error bounds match published hardware observations |
+| `FV1_DELAY_REFERENCE_16` | historical upper-16-bit model, retained for existing SDK callers and comparisons | PROJECT DIAGNOSTIC |
 | `FV1_DELAY_FULL_24` | diagnostic model preserving all 24 bits | PROJECT DIAGNOSTIC; not a silicon claim |
 | LOG/EXP scaling | LOG result uses the documented /16 convention and EXP is paired to that scale | DOCUMENTED / SPEC-DERIVED |
 | LOG/EXP approximation at extreme codes | current mathematical approximation | PROJECT ASSUMPTION / SILICON-PENDING |
@@ -188,6 +189,39 @@ RPTR2, JAM, raw LFO flags, SIN control fields and frequency, and the
 two-tap octave transposition path. All cases use documented instruction
 encodings and separate mathematical or observed expectations. This
 does not establish bit-exact LFO behavior for undocumented cases.
+
+## Delay RAM evidence (2026-12-19)
+
+The [SpinASM manual, Delay RAM Memory](https://www.spinsemi.com/Products/datasheets/spn1001-dev/SPINAsmUserManual.pdf#page=24)
+describes conversion between the 24-bit datapath and 14-bit floating-point
+delay words. Frank Thomson confirmed the [one sign, four exponent, nine
+mantissa bit format](https://spinsemi.com/forum/viewtopic.php?p=304) and
+[truncation at high amplitudes](https://spinsemi.com/forum/viewtopic.php?t=37).
+The physical observations in Bank G0/G1 of [ndf-zz/fv1testing](https://github.com/ndf-zz/fv1testing/tree/1d84db242113b672f6935ddba98cbc7634eae056)
+give about 0.1% quantization error at full scale, with a residual below
+eight Q1.23 LSB after the second word is used to store the lost precision.
+These bounds are consistent with nine stored mantissa bits plus the
+implicit leading bit. The model uses signed two's-complement normalization
+and drops the low bits, based on Keith Barr's description of this technique
+in *ASIC Design in the Silicon Sandbox* (2004), pp. 202–204, figs. 8.7/8.8.
+The exact negative rounding, small-value encoding and physical RAM bit
+layout remain silicon-pending. The host encoding is internal; readers,
+the LR latch, snapshots and delay digests use expanded Q1.23 values.
+
+With `FV1_DELAY_FLOAT_14`, values from -1024 through 1023 are exact;
+at full scale the quantization step is 8192 Q1.23 LSB. The error from one
+write is at most 8191 LSB and writing the residual in a second word reduces
+it to at most seven LSB. On 131072 samples of the original G0 and G1
+programs assembled by asfv1, the greatest positive error signals were
+0.999877930 and 0.875 respectively, with no error-signal clipping.
+The old upper-16-bit model gave 0.031127930 and 0.999999881 respectively,
+with 126974 clipped G1 samples. G1 also exposed early saturation of
+the product in RDA at a compressed delay value of -1. RDA, RMPA and WRAP
+now preserve the product's guard bits until the sum is saturated, as
+already established for RDAX by the H6 hardware test. RMPA and WRAP share
+the same multiply-add model; their guard-bit behavior is spec-derived.
+The original SDK default and existing enumerator values remain stable;
+MSXBox selects `FV1_SDK_DELAY_FLOAT_14` explicitly.
 
 ## Primary FV-1 documentation used as specification evidence
 

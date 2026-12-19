@@ -1,5 +1,6 @@
 #include <fv1/fv1.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -97,6 +98,83 @@ void test_delay_quantization_boundary() {
     fv1_destroy(full);
 }
 
+void test_compressed_delay() {
+    // LDAX ADCL; WRA 0,0; RDA 0,1; WRAX DACL,0.
+    const auto words = make_program({enc_rdax(FV1_REG_ADCL, 1.0), enc_wra(0, 0.0),
+                                     0x40000000u, enc_wrax(FV1_REG_DACL, 0.0)});
+    fv1_engine* e = load(words, FV1_DELAY_FLOAT_14);
+    constexpr int32_t scale = 1 << 23;
+    float left = 0, right = 0;
+    auto store = [&](int32_t input) {
+        check(fv1_process_sample(e, static_cast<float>(input) / scale, 0, &left, &right) == FV1_OK,
+              "compressed delay process");
+        fv1_snapshot snap{};
+        fv1_get_snapshot(e, &snap);
+        const uint32_t address = (snap.delay_pointer + 1u) & (FV1_DELAY_WORDS - 1u);
+        int32_t word = 0;
+        check(fv1_read_delay_word(e, address, &word) == FV1_OK, "compressed delay inspection");
+        check(word == snap.lr && word == static_cast<int32_t>(left * scale), "delay inspection agrees with RDA and LR");
+        return word;
+    };
+
+    int32_t worst_error = 0, worst_corrected_error = 0;
+    auto verify = [&](int32_t input) {
+        // Independent expected quantization: find the smallest integer step
+        // that fits the signed eleven-bit normalized value, then truncate.
+        int32_t quantum = 1;
+        while (input < -1024 * quantum || input >= 1024 * quantum) quantum *= 2;
+        const int32_t remainder = ((input % quantum) + quantum) % quantum;
+        const int32_t stored = store(input);
+        check(stored == input - remainder, "compressed delay quantization");
+        const int32_t error = input - stored;
+        worst_error = std::max(worst_error, error);
+        const int32_t corrected_error = error - store(error);
+        worst_corrected_error = std::max(worst_corrected_error, corrected_error);
+        check(corrected_error >= 0 && corrected_error < 8, "two-word delay precision");
+    };
+
+    // Cover every normalized mantissa for each exponent, both edges of each
+    // quantization interval, the unnormalized range, and both Q1.23 extremes.
+    for (int32_t quantum = 1; quantum <= 8192; quantum *= 2) {
+        for (int32_t mantissa = -1024; mantissa < 1024; ++mantissa) {
+            verify(mantissa * quantum);
+            if (quantum > 1) verify(mantissa * quantum + quantum - 1);
+        }
+    }
+    check(worst_error == 8191 && worst_corrected_error == 7, "measured delay precision bounds (G0/G1)");
+
+    fv1_reset(e, 1);
+    fv1_state_digest empty{};
+    check(fv1_get_state_digest(e, &empty) == FV1_OK, "empty delay digest");
+    check(store(1234567) == 1232896, "write compressed delay at address zero");
+    fv1_state_digest written{};
+    check(fv1_get_state_digest(e, &written) == FV1_OK && written.delay_hash != empty.delay_hash,
+          "digest observes compressed delay write");
+    fv1_reset(e, 0);
+    int32_t word = 0;
+    check(fv1_read_delay_word(e, 0, &word) == FV1_OK && word == 1232896, "reset preserves compressed delay");
+    fv1_reset(e, 1);
+    check(fv1_read_delay_word(e, 0, &word) == FV1_OK && word == 0, "reset clears compressed delay");
+    check(fv1_get_state_digest(e, &written) == FV1_OK && written.delay_hash == empty.delay_hash,
+          "cleared delay digest");
+    fv1_destroy(e);
+
+    // Bank G1's error cancellation, including the negative full-scale
+    // expansion where early RDA saturation used to lose an extra LSB.
+    const auto corrected = make_program({enc_rdax(FV1_REG_ADCL, 1.0), enc_wra(0, 1.0),
+                                         0xc0000000u, enc_wra(1, 0.0), // RDA 0,-1; WRA 1,0
+                                         0x40000000u, 0x40000020u, // RDA 0,1; RDA 1,1
+                                         enc_wrax(FV1_REG_DACL, 0.0)});
+    e = load(corrected, FV1_DELAY_FLOAT_14);
+    for (int32_t input : {-8388608, -8381592, -8381591, -1048577, -1025, 0, 1025, 8388607}) {
+        check(fv1_process_sample(e, static_cast<float>(input) / scale, 0, &left, &right) == FV1_OK,
+              "two-word delay process");
+        const int32_t error = input - static_cast<int32_t>(left * scale);
+        check(error >= 0 && error < 8, "two-word delay through the instruction path");
+    }
+    fv1_destroy(e);
+}
+
 void test_saturation_and_bitwise_edges() {
     auto positive = make_program({enc_rdax(FV1_REG_ADCL, 1.0), enc_sof(1.9999, 0.0), enc_wrax(FV1_REG_DACL, 0.0)});
     fv1_engine* e = load(positive, FV1_DELAY_FULL_24);
@@ -141,6 +219,7 @@ void test_pot_code_endpoints() {
 int main() {
     test_time_coordinates_and_digest();
     test_delay_quantization_boundary();
+    test_compressed_delay();
     test_saturation_and_bitwise_edges();
     test_pot_code_endpoints();
     std::cout << "Phase 5C numeric/time/state boundary tests: PASS\n";

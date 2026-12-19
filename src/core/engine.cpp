@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -82,6 +83,34 @@ inline int32_t sign_extend(uint32_t x, unsigned bits) {
     const uint32_t m = 1u << (bits - 1u);
     x &= (1u << bits) - 1u;
     return static_cast<int32_t>((x ^ m) - m);
+}
+
+// Host representation of compressed delay RAM: sign, four-bit exponent and
+// nine stored mantissa bits. The normalized bit opposite the sign is implicit.
+// Exponent zero represents small, unnormalized values and encodes silence as 0.
+// The physical RAM's bit ordering and exponent encoding are undocumented.
+constexpr uint16_t DELAY_SIGN = 0x2000;
+constexpr uint16_t DELAY_MANTISSA_MASK = 0x01ff;
+
+inline uint16_t compress_delay14(int32_t value) {
+    // Folding the sign bits makes the highest differing bit easy to locate.
+    const uint32_t magnitude = static_cast<uint32_t>(value < 0 ? ~value : value);
+    const uint16_t sign = value < 0 ? DELAY_SIGN : 0;
+    if (magnitude < 512) {
+        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(value) & DELAY_MANTISSA_MASK));
+    }
+    const unsigned shift = std::bit_width(magnitude) - 10u;
+    const uint32_t mantissa = static_cast<uint32_t>(value >> shift) & DELAY_MANTISSA_MASK;
+    return static_cast<uint16_t>(sign | ((shift + 1u) << 9) | mantissa);
+}
+
+inline int32_t expand_delay14(uint16_t word) {
+    const bool negative = (word & DELAY_SIGN) != 0;
+    const unsigned exponent = (word >> 9) & 0x0fu;
+    const int32_t mantissa = word & DELAY_MANTISSA_MASK;
+    if (exponent == 0) return negative ? mantissa - 512 : mantissa;
+    const int32_t normalized = negative ? mantissa - 1024 : mantissa + 512;
+    return normalized * (1 << (exponent - 1u));
 }
 
 inline int64_t mul_wide(int64_t value, int32_t coefficient, unsigned frac_bits) {
@@ -292,15 +321,15 @@ struct fv1_engine {
     uint64_t sample_counter = 0;
     uint32_t instruction_counter = 0;
 
+    int32_t delay_value(uint32_t idx) const {
+        if (config.delay_model == FV1_DELAY_FULL_24) return delay24[idx];
+        if (config.delay_model == FV1_DELAY_FLOAT_14) return expand_delay14(static_cast<uint16_t>(delay16[idx]));
+        return static_cast<int32_t>(delay16[idx]) * 256;
+    }
+
     int32_t read_delay(int32_t relative) {
         const uint32_t idx = (delay_ptr + static_cast<uint32_t>(relative)) & DELAY_MASK;
-        int32_t v;
-        if (config.delay_model == FV1_DELAY_FULL_24) {
-            v = delay24[idx];
-        } else {
-            v = static_cast<int32_t>(delay16[idx]) * 256;
-        }
-        lr = sat24(v);
+        lr = delay_value(idx);
         return lr;
     }
 
@@ -309,6 +338,8 @@ struct fv1_engine {
         const int32_t v = sat24(value);
         if (config.delay_model == FV1_DELAY_FULL_24) {
             delay24[idx] = v;
+        } else if (config.delay_model == FV1_DELAY_FLOAT_14) {
+            delay16[idx] = static_cast<int16_t>(compress_delay14(v));
         } else {
             delay16[idx] = static_cast<int16_t>(v >> 8);
         }
@@ -411,14 +442,14 @@ struct fv1_engine {
             case OP_RDA: {
                 acc_to_pacc();
                 const int32_t mem = read_delay(static_cast<int32_t>(d.u16));
-                acc = sat24(static_cast<int64_t>(acc) + mul_q(mem, d.a, 9));
+                acc = sat24(static_cast<int64_t>(acc) + mul_wide(mem, d.a, 9));
                 break;
             }
             case OP_RMPA: {
                 acc_to_pacc();
                 const int32_t relative = regs[FV1_REG_ADDR_PTR] >> 8;
                 const int32_t mem = read_delay(relative);
-                acc = sat24(static_cast<int64_t>(acc) + mul_q(mem, d.a, 9));
+                acc = sat24(static_cast<int64_t>(acc) + mul_wide(mem, d.a, 9));
                 break;
             }
             case OP_WRA: {
@@ -430,7 +461,7 @@ struct fv1_engine {
             case OP_WRAP: {
                 acc_to_pacc();
                 write_delay(static_cast<int32_t>(d.u16), acc);
-                acc = sat24(static_cast<int64_t>(mul_q(acc, d.a, 9)) + lr);
+                acc = sat24(mul_wide(acc, d.a, 9) + lr);
                 break;
             }
             case OP_RDAX: {
@@ -826,10 +857,7 @@ fv1_result fv1_get_state_digest(const fv1_engine* e, fv1_state_digest* digest) {
 
     uint64_t delay = FNV_OFFSET;
     for (uint32_t i = 0; i < FV1_DELAY_WORDS; ++i) {
-        const int32_t value = e->config.delay_model == FV1_DELAY_FULL_24
-            ? sat24(e->delay24[i])
-            : sat24(static_cast<int32_t>(e->delay16[i]) * 256);
-        hash_integer_le(delay, value);
+        hash_integer_le(delay, e->delay_value(i));
     }
 
     digest->architectural_hash = arch;
@@ -840,10 +868,7 @@ fv1_result fv1_get_state_digest(const fv1_engine* e, fv1_state_digest* digest) {
 
 fv1_result fv1_read_delay_word(const fv1_engine* e, uint32_t address, int32_t* value) {
     if (!e || !value || address >= FV1_DELAY_WORDS) return FV1_ERROR_INVALID_ARGUMENT;
-    if (e->config.delay_model == FV1_DELAY_FULL_24)
-        *value = sat24(e->delay24[address]);
-    else
-        *value = sat24(static_cast<int32_t>(e->delay16[address]) * 256);
+    *value = e->delay_value(address);
     return FV1_OK;
 }
 

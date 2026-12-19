@@ -152,13 +152,16 @@ fv1_sdk_result fv1_sdk_engine_create_v1(const fv1_sdk_engine_config_v1* config,
     }
     if (!std::isfinite(config->virtual_sample_rate) || !(config->virtual_sample_rate > 0.0))
         return FV1_SDK_ERROR_INVALID_ARGUMENT;
-    if (config->delay_model > FV1_SDK_DELAY_FULL_24) return FV1_SDK_ERROR_INVALID_ARGUMENT;
+    if (config->delay_model > FV1_SDK_DELAY_FLOAT_14) return FV1_SDK_ERROR_INVALID_ARGUMENT;
 
     auto* wrapper = new (std::nothrow) fv1_sdk_engine{};
     if (!wrapper) return FV1_SDK_ERROR_OUT_OF_MEMORY;
     fv1_config core_config{};
     core_config.virtual_sample_rate = config->virtual_sample_rate;
-    core_config.delay_model = config->delay_model == FV1_SDK_DELAY_FULL_24 ? FV1_DELAY_FULL_24 : FV1_DELAY_REFERENCE_16;
+    static_assert(static_cast<uint32_t>(FV1_DELAY_REFERENCE_16) == FV1_SDK_DELAY_REFERENCE_16);
+    static_assert(static_cast<uint32_t>(FV1_DELAY_FULL_24) == FV1_SDK_DELAY_FULL_24);
+    static_assert(static_cast<uint32_t>(FV1_DELAY_FLOAT_14) == FV1_SDK_DELAY_FLOAT_14);
+    core_config.delay_model = static_cast<fv1_delay_model>(config->delay_model);
     wrapper->core = fv1_create(&core_config);
     if (!wrapper->core) {
         delete wrapper;

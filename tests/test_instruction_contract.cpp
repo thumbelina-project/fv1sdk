@@ -153,6 +153,27 @@ void test_hardware_guard_bits() {
         enc_sof(0.0, -0.5), enc_rdfx(FV1_REG0, 0.75), enc_wrax(FV1_REG_DACL, 0.0),
     });
     near(run_left(rdfx, 0.75f, 0.0f), -0.1875, 0.0, "RDFX retains guard bits in difference");
+
+    // Delay MAC has the same final saturation: in G1 the product of -1
+    // and a delay sample rounded to -1 must reach the adder as +1.
+    const auto subtract_delay = program({
+        enc_rdax(FV1_REG_ADCL, 1.0), enc_wra(0), enc_rdax(FV1_REG_ADCL, 1.0),
+        0xc0000000u, enc_wrax(FV1_REG_DACL, 0.0), // RDA 0,-1
+    });
+    near(run_left(subtract_delay, -1.0f, 0.0f), 0.0, 0.0, "RDA cancels negative full scale exactly");
+    for (uint32_t read : {0x80000000u, 0x80000001u}) { // RDA 0,-2; RMPA -2 (ADDR_PTR=0)
+        const auto delay_mac = program({
+            enc_rdax(FV1_REG_ADCL, 1.0), enc_wra(0), enc_rdax(FV1_REG_ADCL, 1.0),
+            read, enc_wrax(FV1_REG_DACL, 0.0),
+        });
+        near(run_left(delay_mac, -0.75f, 0.0f), 0.75, 0.0, "delay read MAC saturates after addition");
+    }
+    const auto wrap = program({
+        enc_rdax(FV1_REG_ADCL, 1.0), enc_wra(0), 0x00000000u, // RDA 0,0 loads LR
+        enc_rdax(FV1_REG_ADCL, 1.0), 0x80000023u, // WRAP 1,-2
+        enc_wrax(FV1_REG_DACL, 0.0),
+    });
+    near(run_left(wrap, -0.75f, 0.0f), 0.75, 0.0, "WRAP saturates after adding LR");
 }
 
 void test_hardware_register_access() {

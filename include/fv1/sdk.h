@@ -84,7 +84,8 @@ enum {
 typedef uint32_t fv1_sdk_delay_model;
 enum {
     FV1_SDK_DELAY_REFERENCE_16 = 0,
-    FV1_SDK_DELAY_FULL_24 = 1
+    FV1_SDK_DELAY_FULL_24 = 1,
+    FV1_SDK_DELAY_FLOAT_14 = 2
 };
 
 /* Feature discovery is intentionally a bitset rather than a growing enum API.

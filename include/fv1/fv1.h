@@ -45,15 +45,16 @@ typedef enum fv1_result {
 } fv1_result;
 
 typedef enum fv1_delay_model {
-    /* Phase-1 reference model: delay samples retain the upper 16 bits of the
-       24-bit datapath. This deliberately models the FV-1 delay RAM's reduced
-       precision, while the exact proprietary floating representation remains
-       a later hardware-validation target. */
+    /* Historical reference model: retain the upper 16 bits of the datapath. */
     FV1_DELAY_REFERENCE_16 = 0,
 
     /* Diagnostic mode: preserve all 24 bits. Useful for isolating delay-RAM
        quantization artifacts when comparing algorithms. */
-    FV1_DELAY_FULL_24 = 1
+    FV1_DELAY_FULL_24 = 1,
+
+    /* Model the compressed delay RAM with a 14-bit floating representation
+       and ten significant magnitude bits (including the implicit bit). */
+    FV1_DELAY_FLOAT_14 = 2
 } fv1_delay_model;
 
 typedef struct fv1_config {
