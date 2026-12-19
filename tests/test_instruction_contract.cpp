@@ -1,10 +1,12 @@
 #include <fv1/fv1.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <numbers>
 #include <string>
 
 namespace {
@@ -22,6 +24,22 @@ std::uint32_t enc_exp(double c, double d) { return (q14(c) << 16u) | (q10(d) << 
 std::uint32_t enc_sof(double c, double d) { return (q14(c) << 16u) | (q10(d) << 5u) | 0x0du; }
 std::uint32_t enc_skp(unsigned flags, unsigned count) { return (flags << 27u) | (count << 21u) | 0x11u; }
 constexpr std::uint32_t enc_clr() { return 0x0eu; }
+std::uint32_t enc_or(unsigned bits) { return ((bits & 0xffffffu) << 8u) | 0x0fu; }
+std::uint32_t enc_wra(unsigned address) { return ((address & 0x7fffu) << 5u) | 0x02u; }
+std::uint32_t enc_wlds(unsigned lfo, unsigned rate, unsigned range) {
+    return (lfo << 29u) | (rate << 20u) | (range << 5u) | 0x12u;
+}
+std::uint32_t enc_wldr(unsigned lfo, int rate, unsigned range_code) {
+    return 0x40000000u | (lfo << 29u) | ((static_cast<unsigned>(rate) & 0xffffu) << 13u) |
+           (range_code << 5u) | 0x12u;
+}
+std::uint32_t enc_cho(unsigned type, unsigned lfo, unsigned flags, unsigned operand = 0) {
+    return (type << 30u) | (flags << 24u) | (lfo << 21u) | ((operand & 0xffffu) << 5u) | 0x14u;
+}
+
+constexpr unsigned cho_rda = 0, cho_sof = 2, cho_rdal = 3;
+constexpr unsigned cho_cos = 1, cho_reg = 2, cho_compc = 4, cho_compa = 8, cho_rptr2 = 16, cho_na = 32;
+constexpr double lsb = 1.0 / (1u << 23);
 
 std::array<std::uint32_t, FV1_PROGRAM_WORDS> program(std::initializer_list<std::uint32_t> code) {
     std::array<std::uint32_t, FV1_PROGRAM_WORDS> words{};
@@ -31,15 +49,25 @@ std::array<std::uint32_t, FV1_PROGRAM_WORDS> program(std::initializer_list<std::
     return words;
 }
 
-float run_left(const std::array<std::uint32_t, FV1_PROGRAM_WORDS>& words, float l, float r) {
+fv1_engine* load(const std::array<std::uint32_t, FV1_PROGRAM_WORDS>& words) {
     fv1_config cfg{32768.0, FV1_DELAY_FULL_24};
     fv1_engine* e = fv1_create(&cfg);
     check(e != nullptr, "engine allocation");
     check(fv1_load_words(e, words.data(), words.size()) == FV1_OK, "program load");
-    float out_l = 0.0f, out_r = 0.0f;
-    check(fv1_process_sample(e, l, r, &out_l, &out_r) == FV1_OK, "sample execution");
+    return e;
+}
+
+std::array<float, 2> sample(fv1_engine* e, float l = 0.0f, float r = 0.0f) {
+    std::array<float, 2> out{};
+    check(fv1_process_sample(e, l, r, &out[0], &out[1]) == FV1_OK, "sample execution");
+    return out;
+}
+
+float run_left(const std::array<std::uint32_t, FV1_PROGRAM_WORDS>& words, float l, float r) {
+    fv1_engine* e = load(words);
+    const auto out = sample(e, l, r);
     fv1_destroy(e);
-    return out_l;
+    return out[0];
 }
 
 void near(float actual, double expected, double tol, const char* label) {
@@ -149,6 +177,260 @@ void test_hardware_register_access() {
         near(run_left(words, 0.25f, 0.0f), 0.5, 0.0, "undocumented register reads ACC");
     }
 }
+
+// AN-0001: C=16384 changes the delay by one sample per sample period.
+// The measured full-range ramp RDAL signal spans 0..0.5 (Bank C4).
+void test_ramp_rate_and_range() {
+    for (unsigned range_code = 0; range_code < 4; ++range_code) {
+        const unsigned length = 4096u >> range_code;
+        auto* e = load(program({
+            enc_skp(0x10, 1), enc_wldr(0, -16384, range_code),
+            enc_cho(cho_rdal, 2, cho_reg), enc_wrax(FV1_REG_DACL, 0),
+        }));
+        for (unsigned i = 0; i <= length; ++i) {
+            near(sample(e)[0], static_cast<double>(i % length) / 8192.0, lsb, "ramp range and rate");
+        }
+        fv1_destroy(e);
+    }
+    // Both signs of the finest documented rate must keep their fractional
+    // phase, even when RDAL cannot expose the lowest four phase bits yet.
+    for (int rate : {-1, 1}) {
+        auto* e = load(program({
+            enc_skp(0x10, 1), enc_wldr(1, rate, 0),
+            enc_cho(cho_rdal, 3, cho_reg), enc_wrax(FV1_REG_DACL, 0),
+        }));
+        near(sample(e)[0], 0, 0, "ramp starts at zero");
+        for (unsigned i = 1; i <= 32; ++i) {
+            const auto out = sample(e)[0];
+            const unsigned pos = rate < 0 ? i : (4096u << 14u) - i;
+            near(out, static_cast<double>(pos >> 4u) * lsb, 0, "ramp preserves low rate bits");
+        }
+        fv1_destroy(e);
+    }
+
+    auto* fine = load(program({enc_skp(0x10, 1), enc_wldr(0, -1, 0),
+        enc_sof(0, 0.5), enc_cho(cho_sof, 2, cho_reg), enc_wrax(FV1_REG_DACL, 0)}));
+    for (unsigned i = 0; i < 32; ++i) {
+        near(sample(fine)[0], static_cast<double>(i) / 32768.0, lsb, "fractional ramp interpolation");
+    }
+    fv1_destroy(fine);
+
+    // Bank D4: the raw -32768 rate code is accepted, even though the
+    // documented pitch-down range normally stops at -16384.
+    auto* e = load(program({enc_skp(0x10, 1), enc_wldr(0, -32768, 3),
+        enc_cho(cho_rdal, 2, cho_reg), enc_wrax(FV1_REG_DACL, 0)}));
+    for (unsigned i = 0; i <= 256; ++i) {
+        near(sample(e)[0], static_cast<double>((i * 2u) % 512u) / 8192.0, lsb, "raw negative ramp rate");
+    }
+    fv1_destroy(e);
+}
+
+// The manufacturer illustrates a trapezoid in AN-0001 p.7, and hardware
+// observations on the Spin forum place the zero portions at each outer 1/8.
+void test_ramp_crossfade() {
+    auto* e = load(program({
+        enc_skp(0x10, 1), enc_wldr(0, -16384, 0),
+        enc_sof(0, 0.5), enc_cho(cho_sof, 2, cho_reg | cho_na), enc_wrax(FV1_REG_DACL, 0),
+        enc_sof(0, 0.5), enc_cho(cho_sof, 2, cho_na | cho_compc), enc_wrax(FV1_REG_DACR, 0),
+    }));
+    for (unsigned i = 0; i <= 4096; ++i) {
+        const double phase = static_cast<double>(i) / 4096.0;
+        const double distance = std::min(phase, 1.0 - phase);
+        const double mix = std::clamp((distance - 0.125) * 4.0, 0.0, 1.0);
+        const auto out = sample(e);
+        near(out[0], mix * 0.5, lsb, "ramp crossfade trapezoid");
+        near(out[1], (1.0 - mix) * 0.5, lsb, "complementary crossfade");
+    }
+    fv1_destroy(e);
+}
+
+// Frank Thomson's 2022 clarification: a CHO RDA/SOF access without REG
+// retains the captured output until another REG, across sample boundaries.
+void test_cho_capture() {
+    auto* e = load(program({
+        enc_skp(0x10, 1), enc_wldr(0, -8192, 0),
+        enc_rdfx(FV1_REG_ADCL, 0), enc_skp(1, 3),
+        enc_sof(0, 0.5), enc_cho(cho_sof, 2, cho_reg), enc_skp(0, 2),
+        enc_sof(0, 0.5), enc_cho(cho_sof, 2, 0), enc_wrax(FV1_REG_DACL, 0),
+    }));
+    near(sample(e, 0.25f)[0], 0, lsb, "capture initial ramp");
+    near(sample(e, 0.25f)[0], 0.25, lsb, "capture half-sample ramp");
+    near(sample(e, -0.25f)[0], 0.25, lsb, "capture persists across sample boundary");
+    near(sample(e, -0.25f)[0], 0.25, lsb, "capture stays fixed");
+    near(sample(e, 0.25f)[0], 0, lsb, "new REG replaces captured ramp");
+    fv1_reset(e, 1);
+    near(sample(e, -0.25f)[0], 0, lsb, "capture cleared by reset");
+    fv1_destroy(e);
+
+    // Capturing COS selects the waveform before the register. A later
+    // access with no REG must continue to use that captured value.
+    e = load(program({enc_wlds(0, 0, 3),
+        enc_sof(0, 0.5), enc_cho(cho_sof, 0, cho_cos | cho_reg), enc_wrax(FV1_REG_DACL, 0),
+        enc_sof(0, 0.5), enc_cho(cho_sof, 0, 0), enc_wrax(FV1_REG_DACR, 0)}));
+    const auto frame = sample(e);
+    check(frame[0] != 0 && frame[0] == frame[1], "REG retains selected sine/cosine component");
+    fv1_destroy(e);
+}
+
+void test_cho_pointer_and_flags() {
+    // Two interpolations over distinct memory cells, using the ramp
+    // half-range pointer and the direct pointer respectively.
+    const auto words = program({
+        enc_wldr(0, 0, 3),
+        enc_sof(0, 0.25), enc_wra(100), enc_sof(0, 0.75), enc_wra(356),
+        enc_cho(cho_rda, 2, cho_rptr2 | cho_reg | cho_compc, 100), enc_wrax(FV1_REG_DACL, 0),
+        enc_cho(cho_rda, 2, cho_compc, 100), enc_wrax(FV1_REG_DACR, 0),
+    });
+    auto* e = load(words);
+    auto out = sample(e);
+    near(out[0], 0.75, lsb, "second ramp pointer");
+    near(out[1], 0.25, lsb, "first ramp pointer retained");
+    fv1_destroy(e);
+
+    // COMPA is one's complement of the integer address. Its coefficient
+    // is unchanged; the complementary weight belongs on the second tap
+    // (Spin Semiconductor Coding Examples, Chorus).
+    const auto sine = program({
+        enc_wlds(0, 0, 3),
+        enc_sof(0, 0.25), enc_wra(100), enc_sof(0, 0.75), enc_wra(101),
+        enc_cho(cho_rda, 0, cho_cos | cho_reg | cho_compa, 100),
+        enc_cho(cho_rda, 0, cho_cos | cho_compa | cho_compc, 101), enc_wrax(FV1_REG_DACL, 0),
+    });
+    near(run_left(sine, 0, 0), 0.625, 2 * lsb, "COMPA mirrors fractional delay");
+
+    const auto sof = program({enc_wldr(0, 0, 3), enc_sof(0, 0.25),
+        enc_cho(cho_sof, 2, cho_reg | cho_compc, 0xc000), enc_wrax(FV1_REG_DACL, 0)});
+    near(run_left(sof, 0, 0), -0.25, lsb, "CHO SOF signed offset");
+}
+
+void test_ramp_jam() {
+    auto* e = load(program({enc_skp(0x10, 2), enc_wldr(0, -16384, 3), enc_wldr(1, -16384, 3),
+        enc_rdfx(FV1_REG_ADCL, 0), enc_skp(1, 1), 0x000000d3u, // JAM RMP1
+        enc_cho(cho_rdal, 2, cho_reg), enc_wrax(FV1_REG_DACL, 0),
+        enc_cho(cho_rdal, 3, cho_reg), enc_wrax(FV1_REG_DACR, 0)}));
+    sample(e, -0.25f);
+    auto out = sample(e, -0.25f);
+    near(out[0], 1.0 / 8192.0, lsb, "first ramp advances");
+    check(out[0] == out[1], "both ramps advance independently");
+    out = sample(e, 0.25f);
+    near(out[0], 2.0 / 8192.0, lsb, "JAM preserves other ramp");
+    near(out[1], 0, 0, "JAM resets selected ramp");
+    out = sample(e, -0.25f);
+    near(out[1], 1.0 / 8192.0, lsb, "jammed ramp resumes");
+    fv1_destroy(e);
+}
+
+void test_sine_control_bits() {
+    // AN-0001 maps rate to ACC[22:14] and amplitude to ACC[22:8].
+    auto* e = load(program({
+        enc_or(0x8000ff), enc_wrax(FV1_REG_SIN0_RATE, 0),
+        enc_or(0xffffff), enc_wrax(FV1_REG_SIN0_RANGE, 0),
+        enc_cho(cho_rdal, 0, cho_reg), enc_wrax(FV1_REG_DACL, 0),
+        enc_cho(cho_rdal, 0, cho_cos | cho_reg), enc_wrax(FV1_REG_DACR, 0),
+    }));
+    for (int i = 0; i < 10; ++i) {
+        const auto out = sample(e);
+        near(out[0], 0, lsb, "unused SIN rate bits ignored");
+        near(out[1], -32767.0 / 32768.0, lsb, "unused SIN range bits ignored");
+    }
+    fv1_destroy(e);
+}
+
+void test_raw_lfo_flags() {
+    // Bank D2: the ordinary RDAL encoding includes REG. COMPA and COMPC
+    // must not change the raw SIN/COS output; only COS selects quadrature.
+    const auto words = program({
+        enc_wlds(0, 0, 32767),
+        enc_cho(cho_rdal, 0, cho_cos | cho_reg | cho_compa | cho_compc), enc_wrax(FV1_REG_DACL, 0),
+        enc_cho(cho_rdal, 0, cho_cos | cho_reg), enc_wrax(FV1_REG_DACR, 0),
+    });
+    auto* e = load(words);
+    const auto out = sample(e);
+    check(out[0] == out[1] && std::abs(out[0]) > 0.99f, "RDAL cosine ignores unrelated flags");
+    fv1_destroy(e);
+
+    // Bank D2 tested this raw machine word with an initially cleared ACC.
+    // Its external output must be zero even though a live cosine exists.
+    const auto no_reg = program({enc_wlds(0, 0, 32767),
+        enc_cho(cho_rdal, 0, cho_cos), enc_wrax(FV1_REG_DACL, 0)});
+    near(run_left(no_reg, 0, 0), 0, 0, "RDAL without REG does not output the LFO");
+    const auto no_reg_nonzero = program({enc_wlds(0, 0, 32767), enc_sof(0, 0.25),
+        enc_cho(cho_rdal, 0, cho_cos), enc_wrax(FV1_REG_DACL, 0)});
+    near(run_left(no_reg_nonzero, 0, 0), 0, 0, "noncanonical RDAL approximation clears ACC");
+
+    // Bank D3: unrelated flags on a ramp RDAL do not select XFADE or the
+    // second ramp. Both output channels read the same live phase.
+    e = load(program({enc_skp(0x10, 1), enc_wldr(1, -16384, 0),
+        enc_cho(cho_rdal, 3, cho_reg | cho_compa | cho_compc | cho_rptr2 | cho_na), enc_wrax(FV1_REG_DACL, 0),
+        enc_cho(cho_rdal, 3, cho_reg), enc_wrax(FV1_REG_DACR, 0)}));
+    for (unsigned i = 0; i < 4096; ++i) {
+        const auto frame = sample(e);
+        near(frame[0], static_cast<double>(i) / 8192.0, lsb, "RDAL ramp flags ignored");
+        check(frame[0] == frame[1], "RDAL reads the same live ramp phase");
+    }
+    fv1_destroy(e);
+}
+
+// AN-0001's two-integrator sine frequency formula, independent of the
+// undocumented exact integrator rounding and within-sample update slot.
+void test_sine_frequency() {
+    for (unsigned rate : {125u, 500u}) {
+        auto* e = load(program({enc_skp(0x10, 1), enc_wlds(0, rate, 32767),
+            enc_cho(cho_rdal, 0, cho_reg), enc_wrax(FV1_REG_DACL, 0)}));
+        const double period = 2.0 * std::numbers::pi * 131072.0 / rate;
+        unsigned previous_crossing = 0;
+        unsigned crossings = 0;
+        float previous = 0, low = 1, high = -1;
+        for (unsigned i = 0; i < unsigned(4 * period); ++i) {
+            const float value = sample(e)[0];
+            low = std::min(low, value);
+            high = std::max(high, value);
+            if (previous <= 0 && value > 0) {
+                if (crossings != 0) {
+                    near(static_cast<float>(i - previous_crossing), period, 4.0, "SIN rate formula");
+                }
+                previous_crossing = i;
+                ++crossings;
+            }
+            previous = value;
+        }
+        check(crossings >= 3 && low < -0.99f && high > 0.99f, "SIN oscillates at full range");
+        fv1_destroy(e);
+    }
+}
+
+// The pitch-transposition sequence from AN-0001, also exercised on silicon
+// by Bank G7. Use a tone whose period divides the half-range offset so the
+// two independently interpolated taps have coherent phase.
+void test_pitch_transposition() {
+    for (const int rate : {-8192, 16384}) {
+        auto* e = load(program({
+            enc_skp(0x10, 1), enc_wldr(0, rate, 0),
+            enc_rdfx(FV1_REG_ADCL, 0), enc_wra(0),
+            enc_cho(cho_rda, 2, cho_reg | cho_compc, 0), enc_cho(cho_rda, 2, 0, 1), enc_wra(4096),
+            enc_cho(cho_rda, 2, cho_rptr2 | cho_compc, 0), enc_cho(cho_rda, 2, cho_rptr2, 1),
+            enc_cho(cho_sof, 2, cho_na | cho_compc), enc_cho(cho_rda, 2, cho_na, 4096),
+            enc_wrax(FV1_REG_DACL, 0),
+        }));
+        float previous = 0;
+        unsigned crossings = 0;
+        double energy = 0;
+        constexpr unsigned warmup = 8192, frames = 8192;
+        for (unsigned i = 0; i < warmup + frames; ++i) {
+            const float input = static_cast<float>(0.25 * std::sin(2.0 * std::numbers::pi * (i % 64u) / 64.0));
+            const float output = sample(e, input)[0];
+            if (i >= warmup) {
+                if (previous <= 0 && output > 0) ++crossings;
+                energy += double(output) * output;
+            }
+            previous = output;
+        }
+        const unsigned expected = rate > 0 ? 256u : 64u;
+        check(crossings >= expected - 1u && crossings <= expected + 1u, "octave pitch ratio");
+        near(static_cast<float>(energy / frames), 0.25 * 0.25 / 2.0, 0.001, "pitch crossfade signal energy");
+        fv1_destroy(e);
+    }
+}
 }
 
 int main() {
@@ -159,6 +441,15 @@ int main() {
     test_hardware_skip_conditions();
     test_hardware_guard_bits();
     test_hardware_register_access();
+    test_ramp_rate_and_range();
+    test_ramp_crossfade();
+    test_cho_capture();
+    test_cho_pointer_and_flags();
+    test_ramp_jam();
+    test_sine_control_bits();
+    test_raw_lfo_flags();
+    test_sine_frequency();
+    test_pitch_transposition();
     std::cout << "Phase 5C specification-derived instruction contract tests: PASS\n";
     return 0;
 }

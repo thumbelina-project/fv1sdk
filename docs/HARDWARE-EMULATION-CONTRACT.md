@@ -117,13 +117,77 @@ effect-specific compatibility hack.
 | `FV1_DELAY_FULL_24` | diagnostic model preserving all 24 bits | PROJECT DIAGNOSTIC; not a silicon claim |
 | LOG/EXP scaling | LOG result uses the documented /16 convention and EXP is paired to that scale | DOCUMENTED / SPEC-DERIVED |
 | LOG/EXP approximation at extreme codes | current mathematical approximation | PROJECT ASSUMPTION / SILICON-PENDING |
-| SIN/RAMP generators | rates/ranges are clock-dependent stateful generators | DOCUMENTED |
+| SIN/RAMP generators | rates/ranges are clock-dependent stateful generators, with documented rate/range bit fields and full 14-bit ramp fractional phase | DOCUMENTED / SPEC-DERIVED |
 | exact LFO recurrence/update edge | current executable recurrence and end-of-sample update | PROJECT ASSUMPTION / SILICON-PENDING |
-| CHO | LFO-derived delay/address/interpolation behavior and documented flags | partly DOCUMENTED |
-| CHO internal address/fraction partition/corners | current executable split | PROJECT ASSUMPTION / SILICON-PENDING |
+| CHO | persistent captured LFO outputs, integer-address complement, fractional coefficient complement, half-range second pointer, ramp crossfade | DOCUMENTED / SPEC-DERIVED; see evidence below |
+| CHO raw LFO scale | sine amplitude follows SIN_RANGE; full-range ramp RDAL spans 0..0.5 | Published hardware observations / DOCUMENTED |
+| CHO internal address/fraction partition/corners | sine Ka/4 address scale, full ramp phase fraction, complementary coefficients up to unity | PROJECT ASSUMPTION / SILICON-PENDING |
 | RMPA encoding/precision details | current project assembler/core interpretation | PROJECT ASSUMPTION pending stronger primary evidence |
 | ADC/DAC analog response and latency | not modeled as a silicon-equivalent analog path | SILICON-PENDING |
 | crystal/clock rate scaling | virtual sample rate is explicit/configurable | SPEC-DERIVED; physical clock/analog behavior SILICON-PENDING |
+
+## LFO and CHO evidence (2026-12-19)
+
+The manufacturer [AN-0001](https://www.spinsemi.com/Products/appnotes/spn1001/AN-0001.pdf)
+specifies sine rate `Kf/2^17` radians per sample, SIN rate bits ACC[22:14],
+SIN range bits ACC[22:8], and signed ramp rate bits ACC[23:8]. For an
+octave up the ramp delay decreases by one sample per sample period at
+rate 16384; for an octave down it increases by half a sample at -8192.
+The ramp accumulator therefore retains 14 fractional bits, with modulo
+4096, 2048, 1024 or 512 delay samples. The range code is 0, 1, 2 or 3
+respectively, verified using the hardware assembler asfv1 and the
+factory pitch program. The knowledge-base WLDR bit-code list is
+reversed. The raw ramp LFO signal converts to Q1.23 by shifting the
+14-bit fractional phase four bits right (4096 samples correspond to 0.5).
+This agrees with C4 of [ndf-zz/fv1testing](https://github.com/ndf-zz/fv1testing)
+and [Frank Thomson's 2013 confirmation](https://spinsemi.com/forum/viewtopic.php?t=110).
+
+AN-0001 p.7 illustrates the ramp crossfade as a trapezoid. A physical
+FV-1 user [identified the outer zero eighths](https://www.spinsemi.com/forum/viewtopic.php?p=1505).
+The implementation uses zero through the first eighth, a rising quarter,
+a central unity quarter, a falling quarter and a final zero eighth.
+The exact multiplier quantization is pending physical measurements.
+
+The [SpinASM manual, CHO RDA and SOF](https://www.spinsemi.com/Products/datasheets/spn1001-dev/SPINAsmUserManual.pdf#page=55)
+and [manufacturer clarification on REG](https://spinsemi.com/forum/viewtopic.php?t=952)
+describe retaining the captured output until another REG. The core
+retains a capture per generator across sample periods, including the
+selected sine/cosine component and the ramp range at capture. This
+per-generator organization follows the manufacturer's guidance to REG
+each LFO, but the exact internal latch topology is not measured. RPTR2
+wraps a half-range offset; NA selects the primary pointer's crossfade
+without an address offset. COMPA complements the integer address only,
+and COMPC complements the fractional coefficient. This is required by
+the [manufacturer's mirrored chorus examples](https://www.spinsemi.com/knowledge_base/coding_examples.html).
+The coefficient representation models mathematical unity exactly.
+
+The canonical CHO RDAL encoding always sets REG. RDAL reads the live
+generator and ignores COMPA, COMPC, RPTR2 and NA (Bank D2/D3), and its
+REG capture also updates the corresponding retained output in this
+model. A raw instruction with REG cleared produces no LFO output in
+the D2 test (the test clears ACC first); the exact effect on a nonzero
+ACC is a project assumption (currently zero). The snapshot reports raw Q1.23 ramp
+values, while the architectural state digest also includes full ramp
+phase and the REG captures. Reset clears all the captures.
+
+The exact sine-to-address scaling is contradictory in Spin's materials.
+AN-0001's worked `WLDS` example and the SpinASM `WLDS` example imply
+peak Ka/4 delay samples, while other examples describe different spans.
+The existing Ka/4 (ten-bit fraction) interpretation is retained; RDAL
+retains the independent measured raw amplitude scale. Ramp interpolation
+uses the full mathematical 14-bit phase fraction, which is not yet a
+claim about the physical multiplier's bit width. The coupled sine
+integrator and end-of-sample update are retained. The manufacturer
+confirmed that physical LFOs update at differing times inside a sample,
+without publishing instruction-cycle offsets or exact recurrence precision.
+
+`tests/test_instruction_contract.cpp` now exercises all four ramp
+lengths, both signs of the minimum rate, raw out-of-range negative rate,
+fractional interpolation, crossfade plateaux, persistent REG, COMPA,
+RPTR2, JAM, raw LFO flags, SIN control fields and frequency, and the
+two-tap octave transposition path. All cases use documented instruction
+encodings and separate mathematical or observed expectations. This
+does not establish bit-exact LFO behavior for undocumented cases.
 
 ## Primary FV-1 documentation used as specification evidence
 

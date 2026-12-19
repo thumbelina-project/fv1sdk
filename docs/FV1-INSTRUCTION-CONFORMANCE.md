@@ -24,12 +24,12 @@ and real-program vectors. `Silicon` identifies areas that still need a real chip
 | OR | ✓ | ✓ | ✓ | direct 24-bit logical semantics | low risk |
 | XOR / NOT | ✓ | ✓ | ✓ | direct 24-bit logical semantics + explicit NOT test | low risk |
 | SKP / JMP / NOP | ✓ | ✓ | ✓ | conditions/forward skip + RUN tests | event-order corner confirmation |
-| WLDS | ✓ | ✓ | ✓ | documented SIN generator setup | **yes: exact recurrence/update timing** |
-| WLDR | ✓ | ✓ | ✓ | documented RAMP generator setup | **yes: exact recurrence/update timing** |
-| JAM | ✓ | ✓ | ✓ | ramp reset semantics | exact phase/reset timing |
-| CHO RDA | ✓ | ✓ | ✓ | documented role/flags + project internal split | **yes: address/fraction/interpolation corners** |
-| CHO SOF | ✓ | ✓ | ✓ | documented role/flags + project internal split | **yes: coefficient/interpolation corners** |
-| CHO RDAL | ✓ | ✓ | ✓ | documented LFO-read role | exact scaling/phase corners |
+| WLDS | ✓ | ✓ | ✓ | documented SIN generator setup, masked control fields and frequency formula | **yes: exact recurrence/update timing and address scale** |
+| WLDR | ✓ | ✓ | ✓ | documented RAMP generator setup, range and fractional rate; raw negative rate observed on hardware | exact sub-sample update timing |
+| JAM | ✓ | ✓ | ✓ | ramp reset semantics, selected generator checked | exact phase/reset timing |
+| CHO RDA | ✓ | ✓ | ✓ | documented flags, retained REG, mirrored integer address and half-range pointer; octave transposition checked | **yes: address/fraction/interpolation corners** |
+| CHO SOF | ✓ | ✓ | ✓ | retained REG, complementary interpolation and ramp crossfade based on published observations | **yes: exact coefficient resolution** |
+| CHO RDAL | ✓ | ✓ | ✓ | documented raw output, hardware C4/D2/D3/H0 | exact phase and noncanonical encoding behavior |
 
 ## Reading the matrix
 

@@ -62,6 +62,7 @@ constexpr uint8_t SKP_ZRC = 0x08;
 constexpr uint8_t SKP_RUN = 0x10;
 
 constexpr uint8_t CHO_COS   = 0x01;
+constexpr uint8_t CHO_REG   = 0x02;
 constexpr uint8_t CHO_COMPC = 0x04;
 constexpr uint8_t CHO_COMPA = 0x08;
 constexpr uint8_t CHO_RPTR2 = 0x10;
@@ -211,10 +212,10 @@ struct SineLfo {
     }
 
     void tick(int32_t rate_raw) {
-        // Spin's sine generator is conveniently modeled as a coupled
-        // fixed-point integrator. The RATE register's upper bits define the
-        // recurrence coefficient.
-        const int32_t k = rate_raw >> 8;
+        // AN-0001: Kf is ACC[22:14], and radians/sample = Kf / 2^17.
+        // This leaves the existing coupled-integrator approximation used
+        // by the SDK, but excludes the unused sign and low register bits.
+        const int32_t k = static_cast<int32_t>((static_cast<uint32_t>(rate_raw) >> 14u) & 0x1ffu) << 6u;
         const int32_t new_cos = sat24(static_cast<int64_t>(cos) + mul_q23(sin, k));
         const int32_t new_sin = sat24(static_cast<int64_t>(sin) - mul_q23(new_cos, k));
         cos = new_cos;
@@ -223,39 +224,46 @@ struct SineLfo {
 };
 
 struct RampLfo {
-    int32_t pos = 0;
+    // AN-0001 specifies C/2^14 delay samples per sample period. Retain all
+    // of that phase, even when RDAL cannot expose its lowest four bits.
+    static constexpr unsigned phase_bits = 14;
+    uint32_t pos = 0;
 
     void jam() { pos = 0; }
 
     static uint32_t range_mask(int32_t range_raw) {
         const unsigned shift = static_cast<unsigned>((static_cast<uint32_t>(range_raw) >> 21) & 0x3);
-        return 0x3fffffu >> shift;
+        return ((4096u << phase_bits) - 1u) >> shift;
     }
 
     void tick(int32_t rate_raw, int32_t range_raw) {
-        const int32_t step = rate_raw >> 12;
+        const int32_t step = rate_raw >> 8;
         const uint32_t mask = range_mask(range_raw);
-        pos = static_cast<int32_t>((static_cast<uint32_t>(pos - step)) & mask);
+        pos = (pos - static_cast<uint32_t>(step)) & mask;
     }
 
-    int32_t value(int32_t range_raw, bool second_pointer) const {
-        const uint32_t mask = range_mask(range_raw);
-        uint32_t v = static_cast<uint32_t>(pos) & mask;
-        if (second_pointer) v = (v + ((mask + 1u) >> 1u)) & mask;
-        return static_cast<int32_t>(v);
+    uint32_t value(int32_t range_raw) const {
+        return pos & range_mask(range_raw);
     }
 
-    int32_t crossfade(int32_t range_raw) const {
-        const uint32_t mask = range_mask(range_raw);
-        const uint32_t v = static_cast<uint32_t>(pos) & mask;
-        const uint32_t half = (mask + 1u) >> 1u;
-        uint32_t tri = v < half ? v : (mask - v);
-        const unsigned shift = static_cast<unsigned>((static_cast<uint32_t>(range_raw) >> 21) & 0x3);
-        // Normalize the triangle to approximately 0..1 in Q1.23.
-        uint64_t scaled = static_cast<uint64_t>(tri) << (shift + 2u);
-        if (scaled > static_cast<uint64_t>(Q23_MAX)) scaled = Q23_MAX;
-        return static_cast<int32_t>(scaled);
+    static int32_t crossfade(uint32_t value, uint32_t mask) {
+        // AN-0001 p.7 illustrates the flat-topped crossfade waveform.
+        // Physical FV-1 observations put its zero regions in the outer
+        // eighths. The symmetric rising/falling quarters separate those
+        // regions from the central unity plateau.
+        const uint32_t period = mask + 1u;
+        const uint32_t distance = std::min(value, period - value);
+        const uint32_t edge = period >> 3u;
+        const uint32_t width = period >> 2u;
+        if (distance <= edge) return 0;
+        if (distance >= edge + width) return Q23_ONE;
+        return static_cast<int32_t>((static_cast<uint64_t>(distance - edge) * Q23_ONE) / width);
     }
+};
+
+struct ChoLatch {
+    int32_t value = 0;
+    uint32_t ramp_mask = 0;
 };
 
 } // namespace
@@ -273,6 +281,7 @@ struct fv1_engine {
     uint32_t delay_ptr = 0;
     SineLfo sine[2]{};
     RampLfo ramp[2]{};
+    std::array<ChoLatch, 4> cho_latches{};
     float pot[3]{0.0f, 0.0f, 0.0f};
     bool first_run = true;
     bool program_loaded = false;
@@ -351,40 +360,48 @@ struct fv1_engine {
 
     int32_t sine_wide(uint8_t idx, bool cosine) const {
         const int32_t base = cosine ? sine[idx].cos : sine[idx].sin;
-        const int32_t range = regs[idx == 0 ? FV1_REG_SIN0_RANGE : FV1_REG_SIN1_RANGE];
+        const uint32_t raw = static_cast<uint32_t>(regs[idx == 0 ? FV1_REG_SIN0_RANGE : FV1_REG_SIN1_RANGE]);
+        const int32_t range = static_cast<int32_t>(raw & 0x7fff00u);
         return mul_q23(base, range);
     }
 
     struct ChoValues {
-        int32_t wide = 0;
-        int32_t fraction = 0;
-        int32_t xfade = 0;
+        int32_t address = 0;
+        int32_t coefficient = 0;
     };
 
-    ChoValues cho_values(uint8_t lfo, uint8_t flags) const {
+    ChoLatch capture_lfo(uint8_t lfo, uint8_t flags) const {
+        if (lfo <= 1) {
+            return {sine_wide(lfo, (flags & CHO_COS) != 0), 0};
+        }
+        const uint8_t ri = static_cast<uint8_t>(lfo - 2u);
+        const int32_t range_reg = regs[ri == 0 ? FV1_REG_RMP0_RANGE : FV1_REG_RMP1_RANGE];
+        return {static_cast<int32_t>(ramp[ri].value(range_reg)), RampLfo::range_mask(range_reg)};
+    }
+
+    ChoValues cho_values(uint8_t lfo, uint8_t flags) {
+        auto& latch = cho_latches[lfo];
+        if (flags & CHO_REG) latch = capture_lfo(lfo, flags);
+
         ChoValues v{};
         if (lfo <= 1) {
-            v.wide = sine_wide(lfo, (flags & CHO_COS) != 0);
-            if (flags & CHO_COMPA) v.wide = -v.wide;
-            // FV-1 CHO splits a wide LFO result into an integer delay-address
-            // component and fractional interpolation component. The exact
-            // bit partition is hardware-specific; this reference split follows
-            // the public address/interpolation relationship and is validated
-            // later against hardware test vectors.
-            const uint32_t frac10 = static_cast<uint32_t>(v.wide) & 0x3ffu;
-            v.fraction = static_cast<int32_t>(frac10 << 13); // 10-bit -> Q1.23
+            // AN-0001's worked WLDS example uses Ka/4 delay samples
+            // peak. Keep the corresponding ten-bit fractional split.
+            v.address = latch.value >> 10;
+            v.coefficient = static_cast<int32_t>((static_cast<uint32_t>(latch.value) & 0x3ffu) << 13u);
+        } else if (flags & CHO_NA) {
+            v.coefficient = RampLfo::crossfade(static_cast<uint32_t>(latch.value), latch.ramp_mask);
         } else {
-            const uint8_t ri = static_cast<uint8_t>(lfo - 2u);
-            const int32_t range_reg = regs[ri == 0 ? FV1_REG_RMP0_RANGE : FV1_REG_RMP1_RANGE];
-            v.wide = ramp[ri].value(range_reg, (flags & CHO_RPTR2) != 0);
-            const uint32_t frac10 = static_cast<uint32_t>(v.wide) & 0x3ffu;
-            v.fraction = static_cast<int32_t>(frac10 << 13);
-            v.xfade = ramp[ri].crossfade(range_reg);
-            if (flags & CHO_COMPA) {
-                const uint32_t mask = RampLfo::range_mask(range_reg);
-                v.wide = static_cast<int32_t>(mask - (static_cast<uint32_t>(v.wide) & mask));
-            }
+            uint32_t phase = static_cast<uint32_t>(latch.value);
+            if (flags & CHO_RPTR2) phase = (phase + ((latch.ramp_mask + 1u) >> 1u)) & latch.ramp_mask;
+            v.address = static_cast<int32_t>(phase >> RampLfo::phase_bits);
+            v.coefficient = static_cast<int32_t>((phase & ((1u << RampLfo::phase_bits) - 1u)) << (23u - RampLfo::phase_bits));
         }
+        // COMPA is the one's complement of the address portion only. For
+        // mirrored interpolation the coefficient remains tied to the
+        // original fractional phase (COMPC belongs on the second tap).
+        if ((flags & CHO_COMPA) && !(lfo >= 2 && (flags & CHO_NA))) v.address = ~v.address;
+        if (flags & CHO_COMPC) v.coefficient = Q23_ONE - v.coefficient;
         return v;
     }
 
@@ -542,35 +559,27 @@ struct fv1_engine {
                 break;
             }
             case OP_CHO: {
-                const ChoValues cv = cho_values(d.lfo, d.flags);
-                int32_t coeff;
-                if ((d.flags & CHO_NA) && d.lfo >= 2) {
-                    coeff = cv.xfade;
-                } else {
-                    coeff = cv.fraction;
-                }
-                if (d.flags & CHO_COMPC) coeff = Q23_MAX - coeff;
-
-                if (d.cho_type == CHO_TYPE_RDA) {
+                if (d.cho_type == CHO_TYPE_RDAL) {
                     acc_to_pacc();
-                    int32_t address = static_cast<int32_t>(d.u16);
-                    if (!(d.flags & CHO_NA)) {
-                        address += cv.wide >> 10;
-                    }
-                    const int32_t mem = read_delay(address);
-                    acc = sat24(static_cast<int64_t>(acc) + mul_q23(mem, coeff));
-                } else if (d.cho_type == CHO_TYPE_SOF) {
-                    acc_to_pacc();
-                    const int32_t offset_q23 = sign_extend(d.u16, 16) * 256;
-                    acc = sat24(static_cast<int64_t>(mul_q23(acc, coeff)) + offset_q23);
-                } else if (d.cho_type == CHO_TYPE_RDAL) {
-                    acc_to_pacc();
-                    if (d.lfo <= 1) {
-                        acc = sine_wide(d.lfo, (d.flags & CHO_COS) != 0);
+                    // The documented encoding always has REG set. Raw
+                    // RDAL reads the live generator; COMPC/COMPA/RPTR2/NA
+                    // do not modify that value (hardware Bank D2/D3).
+                    if (d.flags & CHO_REG) {
+                        auto& latch = cho_latches[d.lfo];
+                        latch = capture_lfo(d.lfo, d.flags);
+                        acc = d.lfo <= 1 ? latch.value : latch.value >> 4;
                     } else {
-                        const uint8_t i = static_cast<uint8_t>(d.lfo - 2u);
-                        const int32_t range_reg = regs[i == 0 ? FV1_REG_RMP0_RANGE : FV1_REG_RMP1_RANGE];
-                        acc = sat24(static_cast<int64_t>(ramp[i].value(range_reg, false)) * 2);
+                        acc = 0;
+                    }
+                } else if (d.cho_type == CHO_TYPE_RDA || d.cho_type == CHO_TYPE_SOF) {
+                    const ChoValues cv = cho_values(d.lfo, d.flags);
+                    acc_to_pacc();
+                    if (d.cho_type == CHO_TYPE_RDA) {
+                        const int32_t mem = read_delay(static_cast<int32_t>(d.u16) + cv.address);
+                        acc = sat24(static_cast<int64_t>(acc) + mul_q23(mem, cv.coefficient));
+                    } else {
+                        const int32_t offset_q23 = sign_extend(d.u16, 16) * 256;
+                        acc = sat24(static_cast<int64_t>(mul_q23(acc, cv.coefficient)) + offset_q23);
                     }
                 }
                 break;
@@ -659,6 +668,9 @@ void fv1_reset(fv1_engine* e, int clear_delay_ram) {
     e->sine[1].jam();
     e->ramp[0].jam();
     e->ramp[1].jam();
+    e->cho_latches.fill({});
+    e->cho_latches[2].ramp_mask = RampLfo::range_mask(0);
+    e->cho_latches[3].ramp_mask = RampLfo::range_mask(0);
     e->first_run = true;
     e->debug_sample_active = false;
     e->debug_sample_finished = false;
@@ -777,8 +789,8 @@ void fv1_get_snapshot(const fv1_engine* e, fv1_snapshot* s) {
     s->sin_lfo[1] = e->sine_wide(1, false);
     s->cos_lfo[0] = e->sine_wide(0, true);
     s->cos_lfo[1] = e->sine_wide(1, true);
-    s->ramp_lfo[0] = e->ramp[0].value(e->regs[FV1_REG_RMP0_RANGE], false);
-    s->ramp_lfo[1] = e->ramp[1].value(e->regs[FV1_REG_RMP1_RANGE], false);
+    s->ramp_lfo[0] = static_cast<int32_t>(e->ramp[0].value(e->regs[FV1_REG_RMP0_RANGE]) >> 4u);
+    s->ramp_lfo[1] = static_cast<int32_t>(e->ramp[1].value(e->regs[FV1_REG_RMP1_RANGE]) >> 4u);
     s->program_counter = e->debug_pc;
     s->first_run = e->first_run ? 1 : 0;
     s->debug_sample_active = e->debug_sample_active ? 1 : 0;
@@ -800,6 +812,10 @@ fv1_result fv1_get_state_digest(const fv1_engine* e, fv1_state_digest* digest) {
         hash_integer_le(arch, lfo.cos);
     }
     for (const auto& lfo : e->ramp) hash_integer_le(arch, lfo.pos);
+    for (const auto& latch : e->cho_latches) {
+        hash_integer_le(arch, latch.value);
+        hash_integer_le(arch, latch.ramp_mask);
+    }
     hash_u8(arch, e->first_run ? 1u : 0u);
     hash_u8(arch, e->program_loaded ? 1u : 0u);
     hash_u8(arch, e->debug_sample_active ? 1u : 0u);
