@@ -1,4 +1,5 @@
 #include <fv1/fv1.h>
+#include "log_exp_tables.h"
 
 #include <algorithm>
 #include <array>
@@ -6,7 +7,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <new>
 #include <type_traits>
 
@@ -83,6 +83,51 @@ inline int32_t sign_extend(uint32_t x, unsigned bits) {
     const uint32_t m = 1u << (bits - 1u);
     x &= (1u << bits) - 1u;
     return static_cast<int32_t>((x ^ m) - m);
+}
+
+// LOG/EXP reinterpret the 24-bit accumulator as S4.19 for the logarithmic
+// side. Interpolate the normalized fractional part on fixed Q30 tables;
+// the integral exponent is applied exactly. The chip's correction ROM
+// has not been published, so the tables approximate the documented curves.
+constexpr unsigned LOG_FRACTION_BITS = 19;
+constexpr int32_t LOG_OCTAVE = 1 << LOG_FRACTION_BITS;
+constexpr uint32_t LOG_MIN_INPUT = Q23_ONE >> 16;
+
+template <unsigned FractionBits>
+inline uint32_t log_exp_interpolate(const std::array<uint32_t, (1u << fv1_log_exp::table_bits) + 1>& table,
+                                    uint32_t fraction) {
+    constexpr unsigned shift = FractionBits - fv1_log_exp::table_bits;
+    const uint32_t index = fraction >> shift;
+    const uint32_t remainder = fraction & ((1u << shift) - 1u);
+    const uint32_t first = table[index];
+    const uint64_t delta = static_cast<uint64_t>(table[index + 1] - first) * remainder;
+    return first + static_cast<uint32_t>((delta + (1u << (shift - 1))) >> shift);
+}
+
+inline int32_t log_q19(int32_t value) {
+    const uint32_t magnitude = static_cast<uint32_t>(value < 0 ? -value : value);
+    // At and below 2^-16 (128 S.23 codes), the raw logarithm saturates
+    // before applying the instruction's coefficient and offset.
+    if (magnitude <= LOG_MIN_INPUT) return Q23_MIN;
+    if (magnitude >= Q23_ONE) return 0;
+    const unsigned highest = std::bit_width(magnitude) - 1u;
+    const uint32_t fraction = (magnitude << (23u - highest)) - Q23_ONE;
+    const uint32_t mantissa = log_exp_interpolate<23>(fv1_log_exp::log2_mantissa, fraction);
+    constexpr unsigned shift = fv1_log_exp::fraction_bits - LOG_FRACTION_BITS;
+    // The total logarithm is negative. At a halfway code, round away
+    // from zero, as for the original mathematical model.
+    const int32_t fractional_log = static_cast<int32_t>((mantissa + (1u << (shift - 1)) - 1u) >> shift);
+    return (static_cast<int32_t>(highest) - 23) * LOG_OCTAVE + fractional_log;
+}
+
+inline int32_t exp_q23(int32_t value) {
+    // A nonnegative S4.19 input clips to the greatest positive S.23 code.
+    if (value >= 0) return Q23_MAX;
+    const int32_t exponent = value >> LOG_FRACTION_BITS;
+    const uint32_t fraction = static_cast<uint32_t>(value) & (LOG_OCTAVE - 1u);
+    const uint32_t mantissa = log_exp_interpolate<LOG_FRACTION_BITS>(fv1_log_exp::exp2_mantissa, fraction);
+    const unsigned shift = static_cast<unsigned>(static_cast<int>(fv1_log_exp::fraction_bits) - 23 - exponent);
+    return sat24((static_cast<int64_t>(mantissa) + (1u << (shift - 1))) >> shift);
 }
 
 // Host representation of compressed delay RAM: sign, four-bit exponent and
@@ -510,23 +555,12 @@ struct fv1_engine {
             }
             case OP_LOG: {
                 acc_to_pacc();
-                double y;
-                if (acc == 0) {
-                    y = -1.0;
-                } else {
-                    const double mag = std::abs(static_cast<double>(acc) / Q23_ONE);
-                    y = std::log2(std::max(mag, std::numeric_limits<double>::min())) / 16.0;
-                }
-                const int32_t log_q = sat24(static_cast<int64_t>(std::llround(y * Q23_ONE)));
-                acc = sat24(static_cast<int64_t>(mul_q(log_q, d.a, 14)) + (static_cast<int64_t>(d.b) * 8192));
+                acc = sat24(mul_wide(log_q19(acc), d.a, 14) + static_cast<int64_t>(d.b) * 8192);
                 break;
             }
             case OP_EXP: {
                 acc_to_pacc();
-                const double x = static_cast<double>(acc) / Q23_ONE;
-                const double e = x >= 0.0 ? 1.0 : std::exp2(x * 16.0);
-                const int32_t exp_q = sat24(static_cast<int64_t>(std::llround(std::min(e, std::nextafter(1.0, 0.0)) * Q23_ONE)));
-                acc = sat24(static_cast<int64_t>(mul_q(exp_q, d.a, 14)) + (static_cast<int64_t>(d.b) * 8192));
+                acc = sat24(mul_wide(exp_q23(acc), d.a, 14) + static_cast<int64_t>(d.b) * 8192);
                 break;
             }
             case OP_SOF: {

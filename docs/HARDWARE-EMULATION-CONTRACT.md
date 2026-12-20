@@ -116,8 +116,9 @@ effect-specific compatibility hack.
 | `FV1_DELAY_FLOAT_14` | signed mantissa with implicit leading bit, amplitude-dependent truncation | DOCUMENTED / SPEC-DERIVED; error bounds match published hardware observations |
 | `FV1_DELAY_REFERENCE_16` | historical upper-16-bit model, retained for existing SDK callers and comparisons | PROJECT DIAGNOSTIC |
 | `FV1_DELAY_FULL_24` | diagnostic model preserving all 24 bits | PROJECT DIAGNOSTIC; not a silicon claim |
-| LOG/EXP scaling | LOG result uses the documented /16 convention and EXP is paired to that scale | DOCUMENTED / SPEC-DERIVED |
-| LOG/EXP approximation at extreme codes | current mathematical approximation | PROJECT ASSUMPTION / SILICON-PENDING |
+| LOG/EXP scaling and range | S4.19 logarithmic side, S.23 linear side, LOG floor at 2^-16 and EXP saturation at nonnegative input | DOCUMENTED |
+| LOG/EXP coefficient and offset | bounded raw conversion, wide product, final saturation after adding the offset | DOCUMENTED / SPEC-DERIVED |
+| LOG/EXP internal approximation | deterministic interpolated Q30 tables, generated with SN; at most one code from nearest mathematical conversion | PROJECT ASSUMPTION / SILICON-PENDING |
 | SIN/RAMP generators | rates/ranges are clock-dependent stateful generators, with documented rate/range bit fields and full 14-bit ramp fractional phase | DOCUMENTED / SPEC-DERIVED |
 | exact LFO recurrence/update edge | current executable recurrence and end-of-sample update | PROJECT ASSUMPTION / SILICON-PENDING |
 | CHO | persistent captured LFO outputs, integer-address complement, fractional coefficient complement, half-range second pointer, ramp crossfade | DOCUMENTED / SPEC-DERIVED; see evidence below |
@@ -222,6 +223,56 @@ already established for RDAX by the H6 hardware test. RMPA and WRAP share
 the same multiply-add model; their guard-bit behavior is spec-derived.
 The original SDK default and existing enumerator values remain stable;
 MSXBox selects `FV1_SDK_DELAY_FLOAT_14` explicitly.
+
+## LOG and EXP evidence (2026-12-20)
+
+The [SpinASM manual, LOG and EXP](https://www.spinsemi.com/Products/datasheets/spn1001-dev/SPINAsmUserManual.pdf#page=37)
+specifies S4.19 for the logarithmic operand/result. Frank Thomson confirms
+the placement of the binary point in [log/exp exact coefficients](https://www.spinsemi.com/forum/viewtopic.php?p=4207).
+The documented LOG range begins at 2^-16 (128 S.23 codes); the raw
+conversion clamps to -16 below that level, including zero and either
+sign. EXP at -16 produces 2^-16, and all nonnegative operands produce
+0x7fffff. The normalized assembler convention for the offset is S.10,
+also for LOG, consistent with [Thomson's clarification](https://www.spinsemi.com/forum/viewtopic.php?p=2738).
+The coefficient and offset operate on the bounded conversion result with
+guard bits in the product until the final sum is saturated, as in SOF.
+The final-sum behavior is spec-derived from the instruction formula and
+the common MAC, with H5/H6 measuring the analogous SOF/RDAX cases.
+
+Keith Barr, *ASIC Design in the Silicon Sandbox* (McGraw-Hill, 2004),
+p. 204, describes normalization and a correction ROM for LOG, with
+the analogous expansion and inverse correction for EXP. The [manufacturer's
+programming guide](https://spinsemi.com/knowledge_base/pgm_quick.html)
+describes the approximate functions and their limited range. The specific
+FV-1 ROM contents, width and rounding details remain unpublished; the
+[precision question in 2009](https://www.spinsemi.com/forum/viewtopic.php?t=106)
+received no numerical error bound. Bank I of [ndf-zz/fv1testing](https://github.com/ndf-zz/fv1testing/tree/1d84db242113b672f6935ddba98cbc7634eae056)
+confirms the qualitative behavior of LOG/EXP cancellation, variable gain,
+roots and reciprocal saturation. It does not provide raw digital error
+vectors for the conversion ROM. Following the agreed model, the core uses
+deterministic Q30 approximation tables for the mathematical curves.
+
+Both fractional tables have 1024 linear-interpolation intervals. Their
+samples are `log2(1+i/1024)` and `2^(i/1024)`, rounded to Q30 by SN
+v0.6.94. `tools/log-exp-tables` is a separate pinned Go module for
+regeneration. Normal SDK builds use the checked-in header and require
+no Go toolchain. To reproduce it, run from the SDK checkout:
+
+```sh
+cd tools/log-exp-tables
+go run -mod=readonly . > ../../src/core/log_exp_tables.h
+```
+
+LOG normalizes the magnitude into [1,2), adds the exact integral exponent,
+and rounds to S4.19. EXP separates its integral and fractional exponent,
+interpolates and scales to S.23. The former mathematical model's
+nearest rounding is retained; the physical ROM's error and rounding are
+silicon-pending. An exhaustive comparison of all 8388609 magnitudes and
+all 8388609 distinct nonpositive exponential inputs with the mathematical
+formula showed monotonic output and at most one code difference from a
+nearest-rounded reference. Maximum continuous errors were 0.590 S4.19
+LSB for LOG and 0.979 S.23 LSB for EXP. Tests cover each normalized table
+interval, the exact powers of two, signs, endpoints and MAC saturation.
 
 ## Primary FV-1 documentation used as specification evidence
 

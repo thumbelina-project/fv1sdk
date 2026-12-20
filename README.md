@@ -29,6 +29,11 @@ Installed consumers receive:
 
 The installed ABI remains the narrow `fv1_sdk_*` C surface.
 
+The fixed-point LOG/EXP tables in `src/core/log_exp_tables.h` are generated
+with the pinned SN dependency in `tools/log-exp-tables`. The SDK compiles
+the checked-in tables directly. See the [hardware emulation contract](docs/HARDWARE-EMULATION-CONTRACT.md)
+for the mathematical model, its precision and the regeneration command.
+
 ## Source-tree development targets
 
 For migration/testing only, a source checkout also exposes:

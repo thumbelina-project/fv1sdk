@@ -120,6 +120,76 @@ void test_log_exp_documented_scaling() {
     near(run_left(words, 0.25f, 0.0f), 0.25, 8.0 / (1u << 23), "LOG/EXP /16 reciprocal scaling");
 }
 
+void test_log_exp_range_and_precision() {
+    constexpr int32_t one = 1 << 23;
+    constexpr int32_t octave = 1 << 19;
+    const auto words = program({
+        enc_rdfx(FV1_REG_ADCL, 0), enc_log(1.0, 0.0), enc_wrax(FV1_REG_DACL, 0.0),
+        enc_rdfx(FV1_REG_ADCR, 0), enc_exp(1.0, 0.0), enc_wrax(FV1_REG_DACR, 0.0),
+    });
+    fv1_engine* e = load(words);
+    auto raw = [&](int32_t log_input, int32_t exp_input) {
+        const auto out = sample(e, static_cast<float>(log_input) / one, static_cast<float>(exp_input) / one);
+        return std::array<int32_t, 2>{static_cast<int32_t>(out[0] * one), static_cast<int32_t>(out[1] * one)};
+    };
+
+    // The documented S4.19 range is [-16,0] after taking the magnitude.
+    // 2^-16 is 128 S.23 codes and the floor applies before C and D.
+    for (int32_t input : {-128, -127, -1, 0, 1, 127, 128}) {
+        check(raw(input, -one)[0] == -one, "LOG floor at -16");
+    }
+    check(raw(-one, 0) == std::array<int32_t, 2>{0, one - 1}, "LOG/EXP full-scale endpoints");
+    check(raw(one - 1, one - 1) == std::array<int32_t, 2>{0, one - 1}, "EXP positive saturation");
+    for (int n = 1; n <= 16; ++n) {
+        const int32_t value = one >> n;
+        const std::array<int32_t, 2> expected{-n * octave, value};
+        check(raw(value, -n * octave) == expected, "exact powers of two");
+        check(raw(-value, -n * octave) == expected, "LOG uses absolute input");
+    }
+
+    // Independent mathematical reference. Probe every table interval in
+    // every octave, including its endpoints and both signs. The interpolation
+    // error is bounded to one stored code for each individual operation.
+    for (int bit = 7; bit < 23; ++bit) {
+        const int32_t base = 1 << bit;
+        const int32_t step = std::max(1, base / 1024);
+        for (int32_t start = base; start < 2 * base; start += step) {
+            for (int32_t value : {start, start + step - 1}) {
+                const int32_t want = static_cast<int32_t>(std::llround(std::log2(static_cast<double>(value) / one) * octave));
+                const int32_t got = raw(value, 0)[0];
+                check(std::abs(got - want) <= 1, "LOG table accuracy");
+                check(raw(-value, 0)[0] == got, "LOG sign symmetry");
+            }
+        }
+    }
+    for (int n = -16; n < 0; ++n) {
+        for (int32_t fraction = 0; fraction < octave; fraction += octave / 1024) {
+            for (int32_t offset : {0, octave / 2048, octave / 1024 - 1}) {
+                const int32_t value = n * octave + fraction + offset;
+                const int32_t want = static_cast<int32_t>(std::llround(std::exp2(static_cast<double>(value) / octave) * one));
+                check(std::abs(raw(0, value)[1] - want) <= 1, "EXP table accuracy");
+            }
+        }
+    }
+    fv1_destroy(e);
+}
+
+void test_log_exp_final_saturation() {
+    // The documented C*LOG/EXP+D form uses the same MAC as SOF.
+    // Only the raw LOG/EXP result is range-limited before multiplication;
+    // an out-of-range product can be brought back by the offset.
+    const auto check_result = [](uint32_t operation, float input, double expected, const char* label) {
+        const auto words = program({enc_rdfx(FV1_REG_ADCL, 0), operation, enc_wrax(FV1_REG_DACL, 0)});
+        near(run_left(words, input, 0), expected, 0, label);
+    };
+    check_result(enc_log(-1.5, -0.75), 0, 0.75, "LOG floor and positive product guard bits");
+    check_result(enc_log(1.5, 0.75), 0, -0.75, "LOG negative product guard bits");
+    check_result(enc_exp(1.5, -0.75), 0, 6291454.0 / (1 << 23), "EXP positive product guard bits");
+    check_result(enc_exp(-1.5, 0.75), 0.5f, -6291455.0 / (1 << 23), "EXP negative product guard bits");
+    check_result(enc_log(-2.0, 0), 0, 1.0 - lsb, "LOG final positive saturation");
+    check_result(enc_exp(-2.0, 0), 0, -1.0, "EXP final negative saturation");
+}
+
 // Physical FV-1 observations: ndf-zz/fv1testing, Bank C (1 and 3),
 // Bank H (5-7) and Bank D (5-7), commit 1d84db242113b672f6935ddba98cbc7634eae056.
 void test_hardware_skip_conditions() {
@@ -459,6 +529,8 @@ int main() {
     test_rdfx_documented_filter_form();
     test_mulx_fractional_product();
     test_log_exp_documented_scaling();
+    test_log_exp_range_and_precision();
+    test_log_exp_final_saturation();
     test_hardware_skip_conditions();
     test_hardware_guard_bits();
     test_hardware_register_access();
