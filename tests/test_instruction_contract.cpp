@@ -353,6 +353,95 @@ void test_hardware_register_access() {
     }
 }
 
+void test_rmpa_address_field() {
+    // Bank D1 and Thomson's 2018/2025 explanations: bits [22:8]
+    // select an integer tap in the shared circular delay RAM.
+    // asfv1 emits the zero middle field; the manual depicts 0x18.
+    const auto words = program({
+        enc_rdfx(FV1_REG_ADCL, 0), enc_wra(0),
+        enc_rdfx(FV1_REG_ADCR, 0), enc_wrax(FV1_REG_ADDR_PTR, 0),
+        0x40000001u, enc_wrax(FV1_REG_DACL, 0),
+        0x40000301u, enc_wrax(FV1_REG_DACR, 0),
+    });
+    constexpr unsigned size = FV1_DELAY_WORDS;
+    constexpr int32_t one = 1 << 23;
+    // Exactly representable in all three delay modes, with high sample
+    // index bits mixed in to distinguish widely separated taps.
+    const auto signal = [](unsigned n) {
+        return (static_cast<int32_t>(((n * 7919u) ^ (n >> 9u) ^ (n >> 15u)) & 511u) - 256) * 256;
+    };
+    for (auto mode : {FV1_DELAY_REFERENCE_16, FV1_DELAY_FULL_24, FV1_DELAY_FLOAT_14}) {
+        fv1_config cfg{32768.0, mode};
+        fv1_engine* e = fv1_create(&cfg);
+        check(e != nullptr, "RMPA engine allocation");
+        check(fv1_load_words(e, words.data(), words.size()) == FV1_OK, "RMPA program load");
+        unsigned n = 0;
+        const auto verify = [&](unsigned offset, unsigned fraction, bool negative) {
+            const int32_t pointer = static_cast<int32_t>(offset * 256 + fraction) - (negative ? one : 0);
+            const auto out = sample(e, static_cast<float>(signal(n) * lsb), static_cast<float>(pointer * lsb));
+            const float expected = static_cast<float>(signal(n - offset) * lsb);
+            check(out[0] == expected && out[1] == expected, "RMPA integer tap, sign, fraction and encoding");
+            ++n;
+        };
+        // Fill the complete ring and check the wrap of its sample counter.
+        for (unsigned i = 0; i < size; ++i) verify(0, 0, false);
+        fv1_snapshot snapshot{};
+        fv1_get_snapshot(e, &snapshot);
+        check(snapshot.delay_pointer == 0, "RMPA circular pointer at full period");
+        // Visit all 32768 offsets in both signs, varying the fractional byte.
+        for (bool negative : {false, true}) {
+            for (unsigned i = 0; i < size; ++i) {
+                verify((i * 7919u) % size, i & 255u, negative);
+            }
+        }
+        // Exhaust the fractional byte at the endpoints and sign boundary.
+        for (unsigned offset : {0u, 1u, 0x3fffu, 0x4000u, 0x7fffu}) {
+            for (bool negative : {false, true}) {
+                for (unsigned fraction = 0; fraction < 256; ++fraction) {
+                    verify(offset, fraction, negative);
+                }
+            }
+        }
+        fv1_destroy(e);
+    }
+}
+
+void test_rmpa_latches() {
+    const auto words = program({
+        enc_rdfx(FV1_REG_ADCL, 0), enc_wra(0),       // memory[0] = 0.25
+        enc_rdfx(FV1_REG_ADCR, 0), enc_wra(1),       // memory[1] = -0.5
+        0x20u,                                     // RDA 1,0, LR = -0.5
+        enc_or(0x8000ff), enc_wrax(FV1_REG_ADDR_PTR, 0),
+        enc_sof(0, 0.0625),
+        0x20000301u,                               // RMPA 0.5, ACC = 0.1875
+        0x40000042u,                               // WRA 2,1, LR unchanged
+        0x63u,                                     // WRAP 3,0, ACC = LR
+        enc_wrax(FV1_REG_DACL, 0),
+        0x20u,                                     // RDA 1,0, LR = -0.5
+        0x00000001u,                               // RMPA 0 still replaces LR
+        0x63u, enc_wrax(FV1_REG_DACR, 0),
+    });
+    fv1_engine* e = load(words);
+    check(fv1_debug_begin_sample(e, 0.25f, -0.5f) == FV1_OK, "RMPA debug begin");
+    fv1_trace trace{};
+    do {
+        check(fv1_debug_step_instruction(e, &trace) == FV1_OK, "RMPA debug step");
+        if (trace.pc_before == 8) {
+            check(trace.pacc_after == (1 << 19), "RMPA preserves incoming ACC in PACC");
+            check(trace.acc_after == (3 << 19), "RMPA coefficient and accumulate");
+            check(trace.lr_after == (1 << 21), "RMPA LR contains unscaled delay data");
+        }
+        if (trace.pc_before == 13) {
+            check(trace.acc_after == 0 && trace.lr_after == (1 << 21), "RMPA zero coefficient loads LR");
+        }
+    } while (!trace.sample_finished);
+    float left = 0, right = 0;
+    check(fv1_debug_finish_sample(e, &left, &right) == FV1_OK, "RMPA debug finish");
+    near(left, 0.25, 0, "WRAP sees unscaled RMPA LR after WRA");
+    near(right, 0.25, 0, "WRAP sees LR from zero-coefficient RMPA");
+    fv1_destroy(e);
+}
+
 // AN-0001: C=16384 changes the delay by one sample per sample period.
 // The measured full-range ramp RDAL signal spans 0..0.5 (Bank C4).
 void test_ramp_rate_and_range() {
@@ -621,6 +710,8 @@ int main() {
     test_hardware_skip_conditions();
     test_hardware_guard_bits();
     test_hardware_register_access();
+    test_rmpa_address_field();
+    test_rmpa_latches();
     test_ramp_rate_and_range();
     test_ramp_crossfade();
     test_cho_capture();

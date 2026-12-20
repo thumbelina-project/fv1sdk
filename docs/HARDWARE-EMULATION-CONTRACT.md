@@ -127,7 +127,8 @@ effect-specific compatibility hack.
 | CHO | persistent captured LFO outputs, integer-address complement, fractional coefficient complement, half-range second pointer, ramp crossfade | DOCUMENTED / SPEC-DERIVED; see evidence below |
 | CHO raw LFO scale | sine amplitude follows SIN_RANGE; full-range ramp RDAL spans 0..0.5 | Published hardware observations / DOCUMENTED |
 | CHO internal address/fraction partition/corners | sine Ka/4 address scale, full ramp phase fraction, complementary coefficients up to unity | PROJECT ASSUMPTION / SILICON-PENDING |
-| RMPA encoding/precision details | current project assembler/core interpretation | PROJECT ASSUMPTION pending stronger primary evidence |
+| RMPA indirect addressing | ADDR_PTR[22:8], unsigned 15-bit offset in the common circular delay RAM, no interpolator; LR receives the expanded sample even at zero coefficient | DOCUMENTED / physical Bank D1; exact timing SILICON-PENDING |
+| RMPA instruction encoding | signed S1.9 coefficient in bits 31:21; decode opcode 1 with either middle field used by asfv1 or depicted in the manual | DOCUMENTED / hardware-test assembler; other noncanonical encodings SILICON-PENDING |
 | ADC/DAC analog response and latency | not modeled as a silicon-equivalent analog path | SILICON-PENDING |
 | crystal/clock rate scaling | virtual sample rate is explicit/configurable | SPEC-DERIVED; physical clock/analog behavior SILICON-PENDING |
 
@@ -317,6 +318,53 @@ traces, MAXX coefficient signs and ABSA, and 78 combinations of MULX
 register coefficients and 24-bit operands around code boundaries.
 The original WRHX regression demonstrates the premature saturation
 with a 0.25 result instead of 0.375.
+
+## Indirect delay addressing evidence (2026-12-20)
+
+The [SpinASM manual, Delay SRAM](https://www.spinsemi.com/Products/datasheets/spn1001-dev/SPINAsmUserManual.pdf#page=24)
+describes the full 32K-word circular buffer and the down counter shared
+by the delay instructions. The [RMPA instruction](https://www.spinsemi.com/Products/datasheets/spn1001-dev/SPINAsmUserManual.pdf#page=49)
+uses ADDR_PTR (register 0x18) and the signed 11-bit S1.9 coefficient.
+Frank Thomson confirms that [bits 22:8 select the address (2018)](https://www.spinsemi.com/forum/viewtopic.php?t=745)
+and that [RMPA has integer addressing (2025)](https://www.spinsemi.com/forum/viewtopic.php?p=5228).
+Bank D1 of [ndf-zz/fv1testing](https://github.com/ndf-zz/fv1testing/tree/1d84db242113b672f6935ddba98cbc7634eae056)
+observes the same behavior for negative ADDR_PTR. The sign and low
+eight bits are ignored by address generation. D6 confirms that
+instruction-bus reads of ADDR_PTR return zero.
+
+The previous implementation already obtained the correct physical
+address by masking the sum of the signed pointer shift and the common
+delay counter. The core now explicitly extracts the documented unsigned
+15-bit field before adding it to the counter modulo 32768. The register
+latch remains visible in full to the existing debugger API. The
+[instruction notes](https://www.spinsemi.com/knowledge_base/inst_syntax.html)
+specify the simultaneous update of LR and PACC during RMPA. The scaled
+sample is accumulated in ACC with final saturation, while LR keeps the
+expanded, unscaled sample, including when C is zero. A subsequent WRAP
+uses that value. These operations already follow the documented model.
+
+The manual's RMPA encoding depicts 0x18 in bits 20:5, whereas asfv1 1.2.7
+emits a zero field, including for the physically tested D1 program.
+For coefficient 1.0, these produce 0x40000301 and 0x40000001 respectively.
+The existing decoder accepts both and the SDK assembler emits the
+asfv1 form. This preserves the hardware-test and factory program binaries.
+The behavior of arbitrary noncanonical middle-field values has no
+independent physical measurement; the existing permissive decoding is
+retained. Address, LR/PACC, read/write ordering and both encodings are
+covered by regression vectors.
+
+The new tests traverse all 32768 offsets in both signs and exhaust all
+256 fractional values at five boundary addresses in each of the three
+delay storage modes. They also verify pointer persistence, zero-
+coefficient reads, the unscaled LR consumed by WRAP, and the shared
+sample counter across a full revolution. Assembler vectors for two
+adjacent buffers filling the entire memory and RMPA coefficient
+boundaries agree with asfv1 1.2.7. The published D1 and D6 firmware
+programs passed model checks across all 512 POT0 codes. D1 yielded
+256 positive and 256 negative read results, and D6 returned zero from
+ADDR_PTR at every code. Both programs and the two factory programs
+using RMPA (Flange-reverb and Pitch-echo) produced identical observed
+outputs before and after the extraction change.
 
 ## Primary FV-1 documentation used as specification evidence
 

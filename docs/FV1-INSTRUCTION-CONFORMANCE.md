@@ -7,7 +7,7 @@ and real-program vectors. `Silicon` identifies areas that still need a real chip
 | Instruction/family | Production | Independent reference | Diff | Current oracle/confidence | Silicon work still useful |
 |---|:---:|:---:|:---:|---|---|
 | RDA | ✓ | ✓ | ✓ | documented syntax/11-bit coefficient + regression vectors | exact delay storage precision |
-| RMPA | ✓ | ✓ | ✓ | project encoding + executable contract | **yes: encoding/precision audit** |
+| RMPA | ✓ | ✓ | ✓ | documented ADDR_PTR[22:8], integer delay, LR/PACC, physical D1/D6, asfv1 encoding and boundary tests | exact timing, arbitrary noncanonical middle field |
 | WRA | ✓ | ✓ | ✓ | documented syntax + regression vectors | exact delay storage precision |
 | WRAP | ✓ | ✓ | ✓ | documented semantics + regression vectors | exact delay storage precision |
 | RDAX | ✓ | ✓ | ✓ | documented register arithmetic | boundary/rounding confirmation |
@@ -35,7 +35,7 @@ and real-program vectors. `Silicon` identifies areas that still need a real chip
 
 Differential agreement catches implementation drift and many ordinary coding mistakes, but if both
 models embody the same incorrect interpretation of an ambiguous document, both can still agree and be
-wrong relative to silicon. That is why RMPA, delay precision, LOG/EXP and CHO/LFO details stay visibly
+wrong relative to silicon. That is why delay precision, LOG/EXP, CHO/LFO and remaining RMPA encoding corners stay visibly
 marked for later hardware closure.
 
 Any future hardware discrepancy must become a minimal failing vector in this matrix/test hierarchy

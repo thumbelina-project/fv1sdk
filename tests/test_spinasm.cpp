@@ -1,5 +1,6 @@
 #include <fv1/spinasm.hpp>
 
+#include <array>
 #include <cstdint>
 #include <iostream>
 #include <string>
@@ -40,6 +41,32 @@ done:
           "first instruction should not be NOP padding");
     check(result.image[508] == 0 && result.image[509] == 0 && result.image[510] == 0 && result.image[511] == 0x11,
           "last word should be NOP padding");
+
+    // Two adjacent buffers occupy the entire 32K ring, including both
+    // endpoints. Use the same address scaling as Spin's delay examples.
+    // These words match the hardware-test assembler asfv1 -s.
+    const auto indirect = fv1::spinasm::compile(R"(
+MEM FIRST 7
+MEM SECOND 32759
+OR SECOND*256
+WRAX ADDR_PTR,0
+RMPA 1.0
+OR SECOND#*256
+WRAX ADDR_PTR,0
+RMPA -2.0
+RMPA 0.001953125
+RMPA 1.998046875
+)");
+    constexpr std::array<std::uint32_t, 8> expected{
+        0x0008000fu, 0x00000306u, 0x40000001u,
+        0x7fff000fu, 0x00000306u, 0x80000001u, 0x00200001u, 0x7fe00001u,
+    };
+    check(indirect.highest_delay_address == 32767, "full 32K delay buffer");
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        std::uint32_t word = 0;
+        for (std::size_t b = 0; b < 4; ++b) word = (word << 8) | indirect.image[i * 4 + b];
+        check(word == expected[i], "RMPA indirect address and coefficient encoding");
+    }
 
     try {
         (void)fv1::spinasm::compile("RDAX ADCL, 1.0\nNOPE REG0, 1.0\n");

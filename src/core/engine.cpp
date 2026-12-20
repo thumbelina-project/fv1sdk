@@ -492,7 +492,10 @@ struct fv1_engine {
             }
             case OP_RMPA: {
                 acc_to_pacc();
-                const int32_t relative = regs[FV1_REG_ADDR_PTR] >> 8;
+                // ADDR_PTR[22:8] is an unsigned delay offset. The sign
+                // and low eight bits do not affect the read address.
+                const int32_t relative = static_cast<int32_t>(
+                    (static_cast<uint32_t>(regs[FV1_REG_ADDR_PTR]) >> 8) & DELAY_MASK);
                 const int32_t mem = read_delay(relative);
                 acc = sat24(static_cast<int64_t>(acc) + mul_wide(mem, d.a, 9));
                 break;
