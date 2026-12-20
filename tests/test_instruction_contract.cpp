@@ -18,6 +18,9 @@ std::uint32_t q10(double v) { return static_cast<std::uint32_t>(static_cast<std:
 std::uint32_t enc_rdax(unsigned reg, double c) { return (q14(c) << 16u) | ((reg & 0x3fu) << 5u) | 0x04u; }
 std::uint32_t enc_rdfx(unsigned reg, double c) { return (q14(c) << 16u) | ((reg & 0x3fu) << 5u) | 0x05u; }
 std::uint32_t enc_wrax(unsigned reg, double c) { return (q14(c) << 16u) | ((reg & 0x3fu) << 5u) | 0x06u; }
+std::uint32_t enc_wrhx(unsigned reg, double c) { return (q14(c) << 16u) | ((reg & 0x3fu) << 5u) | 0x07u; }
+std::uint32_t enc_wrlx(unsigned reg, double c) { return (q14(c) << 16u) | ((reg & 0x3fu) << 5u) | 0x08u; }
+std::uint32_t enc_maxx(unsigned reg, double c) { return (q14(c) << 16u) | ((reg & 0x3fu) << 5u) | 0x09u; }
 std::uint32_t enc_mulx(unsigned reg) { return ((reg & 0x3fu) << 5u) | 0x0au; }
 std::uint32_t enc_log(double c, double d) { return (q14(c) << 16u) | (q10(d) << 5u) | 0x0bu; }
 std::uint32_t enc_exp(double c, double d) { return (q14(c) << 16u) | (q10(d) << 5u) | 0x0cu; }
@@ -108,6 +111,87 @@ void test_mulx_fractional_product() {
         enc_wrax(FV1_REG_DACL, 0.0),
     });
     near(run_left(words, 0.5f, -0.5f), -0.25, 3.0 / (1u << 23), "MULX fractional product");
+}
+
+void test_filter_write_guard_bits() {
+    // SpinASM manual, ALU diagram and WRHX/WRLX descriptions:
+    // the difference and product retain guard bits until the final sum.
+    const auto verify = [](uint32_t opcode, float previous, float input,
+                           double expected, const char* label) {
+        const auto words = program({
+            enc_rdfx(FV1_REG_ADCL, 0), enc_rdfx(FV1_REG_ADCR, 0),
+            opcode, enc_wrax(FV1_REG_DACL, 0),
+            enc_rdfx(FV1_REG0, 0), enc_wrax(FV1_REG_DACR, 0),
+        });
+        fv1_engine* e = load(words);
+        const auto out = sample(e, previous, input);
+        near(out[0], expected, 0, label);
+        near(out[1], input, 0, "filter writes original ACC");
+        check(fv1_debug_begin_sample(e, previous, input) == FV1_OK, "filter debug begin");
+        fv1_trace trace{};
+        for (int i = 0; i < 3; ++i) {
+            check(fv1_debug_step_instruction(e, &trace) == FV1_OK, "filter debug step");
+        }
+        near(static_cast<float>(trace.pacc_after * lsb), input, 0, "filter updates PACC with original ACC");
+        near(static_cast<float>(trace.acc_after * lsb), expected, 0, "filter debug result");
+        fv1_destroy(e);
+    };
+    verify(enc_wrhx(FV1_REG0, 1.5), -0.75f, 0.75f, 0.375, "WRHX positive product guard bits");
+    verify(enc_wrhx(FV1_REG0, 1.5), 0.75f, -0.75f, -0.375, "WRHX negative product guard bits");
+    verify(enc_wrhx(FV1_REG0, -2), -0.75f, -0.75f, 0.75, "WRHX -2 coefficient");
+    verify(enc_wrhx(FV1_REG0, 1.5), 0.75f, 0.75f, 1.0 - lsb, "WRHX final saturation");
+    verify(enc_wrlx(FV1_REG0, -0.5), 0.75f, -0.75f, 0, "WRLX positive difference guard bits");
+    verify(enc_wrlx(FV1_REG0, -0.5), -0.75f, 0.75f, 0, "WRLX negative difference guard bits");
+    verify(enc_wrlx(FV1_REG0, -1.5), 0.75f, -0.25f, -0.75, "WRLX product guard bits");
+    verify(enc_wrlx(FV1_REG0, -1), 1.0f - static_cast<float>(lsb), -1.0f, -1, "WRLX full positive difference");
+    verify(enc_wrlx(FV1_REG0, -1), -1.0f, 1.0f - static_cast<float>(lsb), 1.0 - lsb, "WRLX full negative difference");
+    verify(enc_wrlx(FV1_REG0, 1), -0.75f, 0.75f, -1, "WRLX final saturation");
+}
+
+void test_mulx_register_precision() {
+    // Frank Thomson, "MULX data resolution?", June 2025:
+    // the multiplier's coefficient is the register's high 16 bits.
+    constexpr int32_t one = 1 << 23;
+    const auto words = program({
+        enc_rdfx(FV1_REG_ADCL, 0), enc_wrax(FV1_REG0, 0),
+        enc_rdfx(FV1_REG_ADCR, 0), enc_mulx(FV1_REG0), enc_wrax(FV1_REG_DACL, 0),
+    });
+    fv1_engine* e = load(words);
+    for (int32_t coefficient : {0, 1, 255, 256, 257, 511, 512, -1, -255, -256, -257, one - 1, -one}) {
+        // Independent floor division for extraction and multiplication.
+        const int32_t code = coefficient / 256 - (coefficient % 256 < 0);
+        for (int32_t input : {one - 1, -one, 1, 1234567, -1234567, one / 2}) {
+            const int64_t product = static_cast<int64_t>(input) * code;
+            const int64_t scaled = product / 32768 - (product % 32768 < 0);
+            const auto expected = std::clamp(scaled, -static_cast<int64_t>(one), static_cast<int64_t>(one - 1));
+            const auto out = sample(e, static_cast<float>(coefficient * lsb), static_cast<float>(input * lsb));
+            near(out[0], static_cast<double>(expected) * lsb, 0, "MULX 24-bit operand, 16-bit coefficient");
+        }
+    }
+    fv1_destroy(e);
+}
+
+void test_maxx_magnitude() {
+    const auto verify = [](double coefficient, float reg, float input, double expected) {
+        const auto words = program({
+            enc_rdfx(FV1_REG_ADCL, 0), enc_wrax(FV1_REG0, 0),
+            enc_rdfx(FV1_REG_ADCR, 0), enc_maxx(FV1_REG0, coefficient),
+            enc_wrax(FV1_REG_DACL, 0),
+        });
+        near(run_left(words, reg, input), expected, 0, "MAXX magnitude comparison");
+    };
+    verify(-1.5, 0.5f, -0.25f, 0.75);
+    verify(1.5, -0.5f, -0.25f, 0.75);
+    verify(0.5, 0.5f, -0.75f, 0.75);
+    verify(-2, -0.75f, 0.25f, 1.0 - lsb);
+    verify(-2, 0.75f, 0.25f, 1.0 - lsb);
+    // ABSA is MAXX REG0,0. Preserve the final signed saturation.
+    verify(0, 0.75f, -1.0f, 1.0 - lsb);
+    verify(0, -1.0f, -static_cast<float>(lsb), lsb);
+    // The existing signed-product truncation precedes magnitude selection.
+    // Hardware rounding for this sub-LSB case is still unmeasured.
+    verify(-0.5, static_cast<float>(lsb), 0, lsb);
+    verify(0.5, static_cast<float>(lsb), 0, 0);
 }
 
 void test_log_exp_documented_scaling() {
@@ -528,6 +612,9 @@ int main() {
     test_rdax_and_register_coefficient();
     test_rdfx_documented_filter_form();
     test_mulx_fractional_product();
+    test_filter_write_guard_bits();
+    test_mulx_register_precision();
+    test_maxx_magnitude();
     test_log_exp_documented_scaling();
     test_log_exp_range_and_precision();
     test_log_exp_final_saturation();

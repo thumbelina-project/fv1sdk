@@ -13,10 +13,10 @@ and real-program vectors. `Silicon` identifies areas that still need a real chip
 | RDAX | ✓ | ✓ | ✓ | documented register arithmetic | boundary/rounding confirmation |
 | RDFX / LDAX | ✓ | ✓ | ✓ | documented filter/load semantics | boundary/rounding confirmation |
 | WRAX | ✓ | ✓ | ✓ | documented register write/scale | boundary/rounding confirmation |
-| WRHX | ✓ | ✓ | ✓ | documented high-pass form | boundary/rounding confirmation |
-| WRLX | ✓ | ✓ | ✓ | documented low-pass form | boundary/rounding confirmation |
-| MAXX / ABSA | ✓ | ✓ | ✓ | documented absolute-value comparison | minimum-negative corner |
-| MULX | ✓ | ✓ | ✓ | documented register multiply | exact rounding corner |
+| WRHX | ✓ | ✓ | ✓ | documented high-pass form, wide product and final sum | hardware boundary/rounding confirmation |
+| WRLX | ✓ | ✓ | ✓ | documented low-pass form, wide difference and product | hardware boundary/rounding confirmation |
+| MAXX / ABSA | ✓ | ✓ | ✓ | documented absolute-value comparison with final saturation | sub-LSB and minimum-negative corners |
+| MULX | ✓ | ✓ | ✓ | 24-bit ACC and upper 16 register bits, confirmed by designer | exact signed rounding corner |
 | LOG | ✓ | ✓ | ✓ | documented LOG2/16 behavior; current approximation | **yes: transfer/edge map** |
 | EXP | ✓ | ✓ | ✓ | documented paired exponent behavior; current approximation | **yes: transfer/edge map** |
 | SOF | ✓ | ✓ | ✓ | documented scale+offset | rounding/saturation edges |

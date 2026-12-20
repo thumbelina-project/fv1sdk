@@ -110,6 +110,9 @@ effect-specific compatibility hack.
 | External program size | 128 × 32-bit words = 512 bytes | DOCUMENTED |
 | RDA/WRA/WRAP coefficient | signed 11-bit encoded coefficient | DOCUMENTED |
 | Register arithmetic coefficients | signed 16-bit field interpreted as Q-format used by SpinASM-compatible encoding | SPEC-DERIVED |
+| WRHX/WRLX | write the original ACC, use the previous PACC and preserve the difference/product guard bits until final saturation | DOCUMENTED / SPEC-DERIVED |
+| MAXX/ABSA | maximum of the two magnitudes, final signed saturation | DOCUMENTED; exact sub-LSB and minimum-negative rounding SILICON-PENDING |
+| MULX | signed 24-bit ACC multiplied by signed upper 16 bits of the selected register (S.15) | DOCUMENTED; exact negative rounding SILICON-PENDING |
 | POT range | 9-bit control codes spanning approximately 0..0.998 | DOCUMENTED |
 | POT hysteresis | real device applies hysteresis | DOCUMENTED; exact transition behavior SILICON-PENDING |
 | Delay memory | 32K words of 14-bit compressed floating-point data, expanded to signed 24-bit values | DOCUMENTED |
@@ -273,6 +276,47 @@ formula showed monotonic output and at most one code difference from a
 nearest-rounded reference. Maximum continuous errors were 0.590 S4.19
 LSB for LOG and 0.979 S.23 LSB for EXP. Tests cover each normalized table
 interval, the exact powers of two, signs, endpoints and MAC saturation.
+
+## Filter arithmetic and MULX evidence (2026-12-20)
+
+The [SpinASM manual, ALU diagram](https://www.spinsemi.com/Products/datasheets/spn1001-dev/SPINAsmUserManual.pdf#page=26)
+shows a 25-bit first-adder result, a 25 × 16-bit multiplier and a wide
+product entering the second adder. Saturation to 24 bits follows that
+adder. The documented [WRLX](https://www.spinsemi.com/Products/datasheets/spn1001-dev/SPINAsmUserManual.pdf#page=46)
+and [WRHX](https://www.spinsemi.com/Products/datasheets/spn1001-dev/SPINAsmUserManual.pdf#page=47)
+instructions save the incoming ACC to the addressed register and compute
+`PACC+(PACC-ACC)*C` and `PACC+ACC*C`, respectively, using the old PACC.
+The next PACC receives the original ACC. Both operations now retain
+guard bits in their intermediate arithmetic. This is derived from the
+common datapath and the instruction equations, with analogous physical
+guard-bit observations for SOF/RDAX/RDFX in Bank H.
+
+In [MULX data resolution? (June 2025)](https://www.spinsemi.com/forum/viewtopic.php?t=988),
+Frank Thomson specifies the 24-bit multiplicand, 16-bit register
+coefficient and the register code 256 corresponding to coefficient code
+one. Thus the register contributes its signed upper 16 bits in S.15
+format. This agrees with the 16-bit multiplier operand in the ALU
+diagram. The engine now discards the low eight coefficient bits before
+multiplication; the ACC retains its 24-bit precision. Signed truncation
+of the product is the same model used by the other MAC instructions.
+The exact low-bit rounding of negative products remains silicon-pending.
+Internal LFO and CHO arithmetic retains its own precision model.
+
+The [MAXX instruction equation](https://www.spinsemi.com/Products/datasheets/spn1001-dev/SPINAsmUserManual.pdf#page=43)
+compares the magnitudes of ACC and the scaled register. The scaled
+operand remains wide through the comparison, then the result saturates
+to the signed 24-bit range. ABSA uses MAXX with a zero coefficient.
+This retains the previous mathematically defined behavior at the
+minimum negative value and the previous signed-product truncation before
+absolute value. The exact silicon behavior at sub-LSB magnitudes and
+the minimum negative code has no independent digital measurement here.
+
+Regression vectors exercise both signs of intermediate overflow,
+full-scale cancellation, original ACC writes, PACC in instruction
+traces, MAXX coefficient signs and ABSA, and 78 combinations of MULX
+register coefficients and 24-bit operands around code boundaries.
+The original WRHX regression demonstrates the premature saturation
+with a 0.25 result instead of 0.375.
 
 ## Primary FV-1 documentation used as specification evidence
 

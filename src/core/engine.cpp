@@ -530,19 +530,20 @@ struct fv1_engine {
                 const int32_t old_pacc = pacc;
                 acc_to_pacc();
                 write_register(d.reg, acc);
-                acc = sat24(static_cast<int64_t>(mul_q(acc, d.a, 14)) + old_pacc);
+                acc = sat24(mul_wide(acc, d.a, 14) + old_pacc);
                 break;
             }
             case OP_WRLX: {
                 const int32_t old_pacc = pacc;
                 acc_to_pacc();
                 write_register(d.reg, acc);
-                acc = sat24(static_cast<int64_t>(old_pacc) + mul_q(sat24(static_cast<int64_t>(old_pacc) - acc), d.a, 14));
+                acc = sat24(static_cast<int64_t>(old_pacc) +
+                            mul_wide(static_cast<int64_t>(old_pacc) - acc, d.a, 14));
                 break;
             }
             case OP_MAXX: {
                 acc_to_pacc();
-                const int32_t scaled = mul_q(read_register(d.reg), d.a, 14);
+                const int64_t scaled = mul_wide(read_register(d.reg), d.a, 14);
                 const int64_t aa = std::llabs(static_cast<long long>(acc));
                 const int64_t bb = std::llabs(static_cast<long long>(scaled));
                 acc = sat24(std::max(aa, bb));
@@ -550,7 +551,9 @@ struct fv1_engine {
             }
             case OP_MULX: {
                 acc_to_pacc();
-                acc = mul_q23(acc, read_register(d.reg));
+                // MULX uses the upper 16 bits of the register as an S.15
+                // coefficient; the ACC multiplicand retains all 24 bits.
+                acc = mul_q(acc, read_register(d.reg) >> 8, 15);
                 break;
             }
             case OP_LOG: {
