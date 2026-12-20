@@ -140,9 +140,15 @@ fv1_result fv1_load_words(fv1_engine* engine, const uint32_t* words, size_t coun
 fv1_result fv1_load_bytes(fv1_engine* engine, const uint8_t* bytes, size_t size);
 fv1_result fv1_get_program_words(const fv1_engine* engine, uint32_t* words, size_t count);
 
-/* Control inputs. Values are clamped to 0..1 and quantized to the FV-1's
-   9-bit POT representation before each sample executes. */
+/* Control inputs. Values are clamped to 0..1. The clocked filter and
+   hysteresis produce a latched 9-bit value before each sample executes.
+   The initial clock after creation or explicit reset uses settled inputs;
+   program loading preserves the control history. */
 void fv1_set_pots(fv1_engine* engine, float pot0, float pot1, float pot2);
+/* Advance only the POT converters by native sample periods, e.g. while
+   program execution is suspended. DSP state and sample counter stay fixed.
+   Call between instruction-stepped samples. */
+fv1_result fv1_advance_pots(fv1_engine* engine, size_t frames);
 
 /* Normal execution. */
 fv1_result fv1_process_sample(fv1_engine* engine,

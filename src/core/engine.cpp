@@ -184,13 +184,44 @@ inline float q23_to_float(int32_t x) {
     return static_cast<float>(static_cast<double>(x) / static_cast<double>(Q23_ONE));
 }
 
-inline int32_t quantize_pot(float x) {
-    if (std::isnan(x)) x = 0.0f;
-    else if (std::isinf(x)) x = x > 0.0f ? 1.0f : 0.0f;
-    const float c = std::clamp(x, 0.0f, 1.0f);
-    const int code = std::clamp(static_cast<int>(std::lround(c * 511.0f)), 0, 511);
-    return code << 14; // code / 512 in Q1.23, max = 0.998046875
-}
+struct PotInput {
+    // Code units with 22 fractional bits. The entire 0..511 range,
+    // including the rounding offset, fits into a signed 32-bit value.
+    static constexpr int32_t unit = 1 << 22;
+    static constexpr int32_t time_constant = 4096;
+    static constexpr int32_t threshold = 3 * unit / 4;
+
+    int32_t target = 0;
+    int32_t filtered = 0;
+    int32_t code = 0;
+
+    void set_target(float normalized) {
+        target = static_cast<int32_t>(static_cast<double>(normalized) * (511 * unit) + 0.5);
+    }
+
+    void settle() {
+        filtered = target;
+        code = (filtered + unit / 2) / unit;
+    }
+
+    void advance(size_t frames) {
+        // A clocked first-order approximation to the documented 125 ms
+        // time constant at 32 kHz. Snap residuals below 1/1024 of a code
+        // to eliminate fixed-point stagnation. A step is at most 1/8
+        // code, so at most one hysteresis threshold is crossed per tick.
+        while (frames != 0 && filtered != target) {
+            const int32_t delta = target - filtered;
+            const int32_t step = delta / time_constant;
+            filtered += step != 0 ? step : delta;
+            const int32_t difference = filtered - code * unit;
+            if (difference >= threshold) ++code;
+            else if (difference <= -threshold) --code;
+            --frames;
+        }
+    }
+
+    int32_t value() const { return code << 14; } // 9-bit code / 512 in S.23
+};
 
 struct DecodedInstruction {
     uint32_t raw{};
@@ -356,7 +387,8 @@ struct fv1_engine {
     SineLfo sine[2]{};
     RampLfo ramp[2]{};
     std::array<ChoLatch, 4> cho_latches{};
-    float pot[3]{0.0f, 0.0f, 0.0f};
+    std::array<PotInput, 3> pots{};
+    bool pots_initialized = false;
     bool first_run = true;
     bool program_loaded = false;
 
@@ -409,12 +441,22 @@ struct fv1_engine {
         }
     }
 
+    void advance_pots(size_t frames) {
+        if (frames == 0) return;
+        if (!pots_initialized) {
+            for (auto& pot : pots) pot.settle();
+            pots_initialized = true;
+        }
+        for (size_t i = 0; i < pots.size(); ++i) {
+            pots[i].advance(frames);
+            regs[FV1_REG_POT0 + i] = pots[i].value();
+        }
+    }
+
     void begin_sample(float in_l, float in_r) {
         regs[FV1_REG_ADCL] = float_to_q23(in_l);
         regs[FV1_REG_ADCR] = float_to_q23(in_r);
-        regs[FV1_REG_POT0] = quantize_pot(pot[0]);
-        regs[FV1_REG_POT1] = quantize_pot(pot[1]);
-        regs[FV1_REG_POT2] = quantize_pot(pot[2]);
+        advance_pots(1);
         debug_pc = 0;
         instruction_counter = 0;
         debug_sample_active = true;
@@ -731,6 +773,8 @@ void fv1_destroy(fv1_engine* engine) {
 void fv1_reset(fv1_engine* e, int clear_delay_ram) {
     if (!e) return;
     e->regs.fill(0);
+    e->pots_initialized = false;
+    for (auto& pot : e->pots) pot.settle();
     e->acc = 0;
     e->pacc = 0;
     e->lr = 0;
@@ -762,7 +806,16 @@ fv1_result fv1_load_words(fv1_engine* e, const uint32_t* words, size_t count) {
         if (e->program[i].opcode > OP_CHO) return FV1_ERROR_INVALID_PROGRAM;
     }
     e->program_loaded = true;
+    // A program change resets the DSP. The independent, clocked POT
+    // converters retain their filter and hysteresis state.
+    const auto pots = e->pots;
+    const bool pots_initialized = e->pots_initialized;
     fv1_reset(e, 1);
+    e->pots = pots;
+    e->pots_initialized = pots_initialized;
+    if (pots_initialized) {
+        for (size_t i = 0; i < pots.size(); ++i) e->regs[FV1_REG_POT0 + i] = pots[i].value();
+    }
     return FV1_OK;
 }
 
@@ -792,9 +845,16 @@ void fv1_set_pots(fv1_engine* e, float pot0, float pot1, float pot2) {
         if (std::isinf(value)) return value > 0.0f ? 1.0f : 0.0f;
         return std::clamp(value, 0.0f, 1.0f);
     };
-    e->pot[0] = sanitize(pot0);
-    e->pot[1] = sanitize(pot1);
-    e->pot[2] = sanitize(pot2);
+    e->pots[0].set_target(sanitize(pot0));
+    e->pots[1].set_target(sanitize(pot1));
+    e->pots[2].set_target(sanitize(pot2));
+}
+
+fv1_result fv1_advance_pots(fv1_engine* e, size_t frames) {
+    if (!e) return FV1_ERROR_INVALID_ARGUMENT;
+    if (e->debug_sample_active) return FV1_ERROR_BAD_STATE;
+    e->advance_pots(frames);
+    return FV1_OK;
 }
 
 fv1_result fv1_debug_begin_sample(fv1_engine* e, float in_l, float in_r) {
@@ -887,6 +947,12 @@ fv1_result fv1_get_state_digest(const fv1_engine* e, fv1_state_digest* digest) {
         hash_integer_le(arch, latch.value);
         hash_integer_le(arch, latch.ramp_mask);
     }
+    for (const auto& pot : e->pots) {
+        hash_integer_le(arch, pot.target);
+        hash_integer_le(arch, pot.filtered);
+        hash_integer_le(arch, pot.code);
+    }
+    hash_u8(arch, e->pots_initialized ? 1u : 0u);
     hash_u8(arch, e->first_run ? 1u : 0u);
     hash_u8(arch, e->program_loaded ? 1u : 0u);
     hash_u8(arch, e->debug_sample_active ? 1u : 0u);

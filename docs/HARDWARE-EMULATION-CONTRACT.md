@@ -113,8 +113,9 @@ effect-specific compatibility hack.
 | WRHX/WRLX | write the original ACC, use the previous PACC and preserve the difference/product guard bits until final saturation | DOCUMENTED / SPEC-DERIVED |
 | MAXX/ABSA | maximum of the two magnitudes, final signed saturation | DOCUMENTED; exact sub-LSB and minimum-negative rounding SILICON-PENDING |
 | MULX | signed 24-bit ACC multiplied by signed upper 16 bits of the selected register (S.15) | DOCUMENTED; exact negative rounding SILICON-PENDING |
-| POT range | 9-bit control codes spanning approximately 0..0.998 | DOCUMENTED |
-| POT hysteresis | real device applies hysteresis | DOCUMENTED; exact transition behavior SILICON-PENDING |
+| POT range | three independent 9-bit ADC codes from 0 through 511, represented as code/512 | DOCUMENTED; normalized voltage calibration PROJECT ASSUMPTION |
+| POT filtering | clocked conversion at Fs, 4096-clock time constant (125 ms at 32.768 kHz); deterministic first-order approximation | DOCUMENTED time constant / PROJECT ASSUMPTION for filter shape |
+| POT hysteresis | stateful thresholds displaced by a quarter code from each nominal rounding boundary | DOCUMENTED hysteresis / PROJECT ASSUMPTION for exact width |
 | Delay memory | 32K words of 14-bit compressed floating-point data, expanded to signed 24-bit values | DOCUMENTED |
 | `FV1_DELAY_FLOAT_14` | signed mantissa with implicit leading bit, amplitude-dependent truncation | DOCUMENTED / SPEC-DERIVED; error bounds match published hardware observations |
 | `FV1_DELAY_REFERENCE_16` | historical upper-16-bit model, retained for existing SDK callers and comparisons | PROJECT DIAGNOSTIC |
@@ -365,6 +366,58 @@ programs passed model checks across all 512 POT0 codes. D1 yielded
 ADDR_PTR at every code. Both programs and the two factory programs
 using RMPA (Flange-reverb and Pitch-echo) produced identical observed
 outputs before and after the extraction change.
+
+## POT conversion and clocking evidence (2026-12-20)
+
+The [FV-1 architecture overview](https://www.spinsemi.com/knowledge_base/arch.html)
+specifies nine-bit quantization and hysteresis on the three control inputs.
+In [Pot-resolution? (November 2006)](https://spinsemi.com/forum/viewtopic.php?t=15),
+Frank Thomson confirms separate ADCs updated at Fs and a clocked
+filter/hysteresis time constant of 125 ms at the nominal 32 kHz clock.
+This corresponds to 4096 sample periods at 32768 Hz. The [2008 discussion
+of pot tracking speed](https://spinsemi.com/forum/viewtopic.php?t=72)
+also confirms the roughly 100 ms response. The [programming guide](https://spinsemi.com/knowledge_base/pgm_quick.html)
+and the 2006 clarification establish the nine-bit range. The [2012
+linearity discussion](https://www.spinsemi.com/forum/viewtopic.php?t=350)
+indicates that actual input-voltage endpoints differ from the supply
+rails. Existing normalized SDK values 0..1 continue to map to the
+0..511 code range; the external voltage calibration is an assumption.
+
+The previous implementation performed an immediate nearest-code
+conversion every sample. The approved approximate model applies a
+first-order filter in code units with 22 fractional bits. Each native
+clock moves the filtered position by (target - position)/4096, with a
+snap of a residual smaller than 1/1024 code to guarantee convergence.
+The output changes from code k to k+1 at k+0.75, and reverses at k+0.25.
+The physical filter topology, bit width, threshold displacement and
+exact initial-state behavior are unpublished. The quarter-code
+displacement on either side of the nominal rounding threshold is an
+explicit project assumption; no analog noise is synthesized.
+The clocked time constant scales with native Fs, independently of host
+wall time and processing block boundaries. Endpoint codes remain 0 and
+511, stored in the register as code << 14. Steady controls skip the
+filter recurrence entirely. Host conversion happens only on setter calls.
+
+On the first sample after creation or explicit reset, the ADCs are
+initialized to their settled current targets. Program changes preserve
+the targets, filtered positions and hysteresis codes, following the
+agreed independent-converter interpretation. The additive
+`fv1_sdk_engine_advance_pots` API advances only these controls during
+native-clock intervals when instruction execution is suspended; the
+DSP sample counter, delay RAM, LFO and other registers do not advance.
+An active instruction-stepped sample keeps its latched POT inputs
+until the next sample. The state digest includes target, position, code
+and initialization state. Exact behavior of physical POT filters during
+program change remains silicon-pending.
+
+Numeric tests verify all 512 initial codes on each channel, monotonic
+and independent opposite-direction steps, the 4096-clock response
+(codes 323 and 188 for the two full-range transitions), both endpoints,
+approach-dependent transitions and rejection of repeated midpoint
+noise. POT-only clock advancement matches normal execution at both
+32768 and 48000 Hz for the same number of native clocks, persists across
+program selection, and leaves DSP time fixed. The previous digital
+tests at constant settings remain applicable.
 
 ## Primary FV-1 documentation used as specification evidence
 

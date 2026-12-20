@@ -41,7 +41,8 @@ constexpr std::uint64_t sdk_capabilities =
     FV1_SDK_CAP_STATE_DIGEST |
     FV1_SDK_CAP_PLANAR_F32 |
     FV1_SDK_CAP_INTERLEAVED_F32 |
-    FV1_SDK_CAP_PROGRAM_READBACK;
+    FV1_SDK_CAP_PROGRAM_READBACK |
+    FV1_SDK_CAP_POT_ADVANCE;
 
 fv1_sdk_result map_result(fv1_result result) noexcept {
     switch (result) {
@@ -230,6 +231,11 @@ fv1_sdk_result fv1_sdk_engine_set_pots(fv1_sdk_engine* engine,
     engine->pots[2] = std::clamp(pot2, 0.0f, 1.0f);
     fv1_set_pots(engine->core, engine->pots[0], engine->pots[1], engine->pots[2]);
     return FV1_SDK_OK;
+}
+
+fv1_sdk_result fv1_sdk_engine_advance_pots(fv1_sdk_engine* engine, size_t frames) {
+    if (!engine || !engine->core) return FV1_SDK_ERROR_INVALID_ARGUMENT;
+    return map_result(fv1_advance_pots(engine->core, frames));
 }
 
 fv1_sdk_result fv1_sdk_engine_process_sample_f32(fv1_sdk_engine* engine,

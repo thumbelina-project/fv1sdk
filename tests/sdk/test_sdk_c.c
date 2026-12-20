@@ -29,6 +29,10 @@ int main(void) {
         (version.capabilities & FV1_SDK_CAP_SPINASM_COMPILER) == 0 ||
         (version.capabilities & FV1_SDK_CAP_DEBUG_STEPPING) == 0)
         return fail("required capabilities missing");
+#ifdef FV1_SDK_CAP_POT_ADVANCE
+    if ((version.capabilities & FV1_SDK_CAP_POT_ADVANCE) == 0)
+        return fail("POT advance capability missing");
+#endif
     if (version.capabilities != fv1_sdk_get_capabilities()) return fail("capability discovery mismatch");
 
     uint8_t program[FV1_SDK_PROGRAM_BYTES];
@@ -84,6 +88,12 @@ int main(void) {
         return fail("single POT update failed");
     if (fv1_sdk_engine_set_pot(engine, 3, 0.5f) != FV1_SDK_ERROR_INVALID_ARGUMENT)
         return fail("invalid POT index accepted");
+#ifdef FV1_SDK_CAP_POT_ADVANCE
+    if (fv1_sdk_engine_advance_pots(NULL, 1) != FV1_SDK_ERROR_INVALID_ARGUMENT ||
+        fv1_sdk_engine_advance_pots(engine, 0) != FV1_SDK_OK ||
+        fv1_sdk_engine_advance_pots(engine, 4096) != FV1_SDK_OK)
+        return fail("POT-only clock API failed");
+#endif
 
     {
         uint8_t roundtrip[FV1_SDK_PROGRAM_BYTES];

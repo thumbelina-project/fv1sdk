@@ -100,6 +100,7 @@ enum {
 #define FV1_SDK_CAP_PLANAR_F32           UINT64_C(1) << 7
 #define FV1_SDK_CAP_INTERLEAVED_F32      UINT64_C(1) << 8
 #define FV1_SDK_CAP_PROGRAM_READBACK     UINT64_C(1) << 9
+#define FV1_SDK_CAP_POT_ADVANCE          UINT64_C(1) << 10
 
 typedef struct fv1_sdk_version_info_v1 {
     uint32_t struct_size;
@@ -210,6 +211,11 @@ FV1_SDK_API fv1_sdk_result FV1_SDK_CALL fv1_sdk_engine_set_pot(fv1_sdk_engine* e
                                                    float value);
 FV1_SDK_API fv1_sdk_result FV1_SDK_CALL fv1_sdk_engine_set_pots(fv1_sdk_engine* engine,
                                                     float pot0, float pot1, float pot2);
+/* Advance the independent POT converters by native sample periods while
+ * DSP execution is suspended. Valid between instruction-stepped samples,
+ * including before a program is loaded. */
+FV1_SDK_API fv1_sdk_result FV1_SDK_CALL fv1_sdk_engine_advance_pots(fv1_sdk_engine* engine,
+                                                      size_t frames);
 
 /* Realtime processing boundary.
  *

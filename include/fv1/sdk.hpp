@@ -87,6 +87,10 @@ public:
         return fv1_sdk_engine_set_pots(handle_, a, b, c);
     }
 
+    fv1_sdk_result advance_pots(std::size_t frames) noexcept {
+        return fv1_sdk_engine_advance_pots(handle_, frames);
+    }
+
     fv1_sdk_result process_sample(float input_left, float input_right,
                                   float& output_left, float& output_right) noexcept {
         return fv1_sdk_engine_process_sample_f32(handle_, input_left, input_right,

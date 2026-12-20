@@ -203,15 +203,112 @@ void test_pot_code_endpoints() {
     auto words = make_program({0x00000205u, enc_wrax(FV1_REG_DACL, 0.0)}); // LDAX POT0
     fv1_engine* e = load(words, FV1_DELAY_FULL_24);
     float left = 0.0f, right = 0.0f;
-    fv1_set_pots(e, 0.0f, 0.0f, 0.0f);
-    check(fv1_process_sample(e, 0.0f, 0.0f, &left, &right) == FV1_OK, "pot zero");
-    fv1_snapshot snap{}; fv1_get_snapshot(e, &snap);
-    check(snap.regs[FV1_REG_POT0] == 0, "POT0 zero code");
-    fv1_set_pots(e, 1.0f, 0.0f, 0.0f);
-    check(fv1_process_sample(e, 0.0f, 0.0f, &left, &right) == FV1_OK, "pot max");
-    fv1_get_snapshot(e, &snap);
-    check(snap.regs[FV1_REG_POT0] == (511 << 14), "POT0 max is 511/512");
+    for (int32_t code = 0; code <= 511; ++code) {
+        const int32_t other = (code * 73) % 512;
+        fv1_reset(e, 1);
+        fv1_set_pots(e, static_cast<float>(code) / 511.0f,
+                     static_cast<float>(511 - code) / 511.0f,
+                     static_cast<float>(other) / 511.0f);
+        check(fv1_process_sample(e, 0.0f, 0.0f, &left, &right) == FV1_OK, "initial POT sample");
+        fv1_snapshot snap{};
+        fv1_get_snapshot(e, &snap);
+        check(snap.regs[FV1_REG_POT0] == (code << 14) &&
+              snap.regs[FV1_REG_POT1] == ((511 - code) << 14) &&
+              snap.regs[FV1_REG_POT2] == (other << 14), "all 512 codes in each ADC");
+        check(left == static_cast<float>(code) / 512.0f, "POT S.23 register read");
+    }
     fv1_destroy(e);
+}
+
+void test_pot_filter_and_hysteresis() {
+    const auto words = make_program({
+        0x00000205u, enc_wrax(FV1_REG_DACL, 0), // LDAX POT0
+        0x00000225u, enc_wrax(FV1_REG_DACR, 0), // LDAX POT1
+    });
+    const auto codes = [](const fv1_engine* e) {
+        fv1_snapshot snap{};
+        fv1_get_snapshot(e, &snap);
+        return std::array<int32_t, 3>{
+            snap.regs[FV1_REG_POT0] / 16384, snap.regs[FV1_REG_POT1] / 16384,
+            snap.regs[FV1_REG_POT2] / 16384,
+        };
+    };
+    constexpr size_t tau = 4096;
+    fv1_engine* running = load(words, FV1_DELAY_FULL_24);
+    // The control clock is independent of the configured sample rate
+    // and may tick before any program has been loaded.
+    fv1_config config{48000.0, FV1_DELAY_FULL_24};
+    fv1_engine* idle = fv1_create(&config);
+    check(idle != nullptr, "POT idle engine");
+    for (auto* e : {running, idle}) {
+        fv1_set_pots(e, 0, 1, 0.5f);
+        check(fv1_advance_pots(e, 1) == FV1_OK, "settle initial POT values");
+        check(codes(e) == std::array<int32_t, 3>{0, 511, 256}, "initial POT endpoints and midpoint");
+        fv1_set_pots(e, 1, 0, 0.5f);
+    }
+    float left = 0, right = 0;
+    std::array<int32_t, 3> previous{0, 511, 256};
+    for (size_t i = 1; i <= 8 * tau; ++i) {
+        check(fv1_process_sample(running, 0, 0, &left, &right) == FV1_OK, "POT dynamic process");
+        const auto current = codes(running);
+        check(current[0] >= previous[0] && current[0] <= previous[0] + 1 &&
+              current[1] <= previous[1] && current[1] >= previous[1] - 1 &&
+              current[2] == 256, "independent monotonic POT filters");
+        check(left == static_cast<float>(current[0]) / 512.0f &&
+              right == static_cast<float>(current[1]) / 512.0f, "POT latched outputs");
+        previous = current;
+        if (i % tau == 0) {
+            check(fv1_advance_pots(idle, tau) == FV1_OK, "POT clocks without DSP execution");
+            check(codes(idle) == current, "POT-only advancement agrees with normal execution");
+            if (i == tau) {
+                check(current == std::array<int32_t, 3>{323, 188, 256}, "one time constant, 63 percent response");
+                check(fv1_load_words(idle, words.data(), words.size()) == FV1_OK, "POT program selection");
+                check(codes(idle) == current, "POT converter state survives program change");
+                check(fv1_load_words(running, words.data(), words.size()) == FV1_OK, "running program selection");
+                check(codes(running) == current, "running POT history survives program change");
+            }
+        }
+    }
+    check(previous == std::array<int32_t, 3>{511, 0, 256}, "POT filters reach endpoints");
+    fv1_snapshot snap{};
+    fv1_get_snapshot(idle, &snap);
+    check(snap.sample_counter == 0 && snap.delay_pointer == 0, "POT clock leaves DSP time and memory pointer fixed");
+    fv1_destroy(idle);
+
+    // Agreed hysteresis band: upward transition at k+0.75 and
+    // downward transition at k+0.25, in units of one ADC code.
+    fv1_set_pots(running, 100.0f / 511, 0, 0);
+    fv1_reset(running, 1);
+    check(fv1_advance_pots(running, 1) == FV1_OK, "reset to settled POT");
+    const auto hold = [&](float target, int32_t expected) {
+        fv1_set_pots(running, target / 511, 0, 0);
+        check(fv1_advance_pots(running, 8 * tau) == FV1_OK, "settling around threshold");
+        check(codes(running)[0] == expected, "POT hysteresis depends on approach direction");
+    };
+    hold(100.6f, 100);
+    hold(100.8f, 101);
+    hold(100.4f, 101);
+    hold(100.2f, 100);
+    // Repeated noise around the nominal midpoint cannot toggle the code.
+    for (int i = 0; i < 128; ++i) {
+        fv1_set_pots(running, (i % 2 ? 100.6f : 100.4f) / 511, 0, 0);
+        check(fv1_advance_pots(running, 512) == FV1_OK && codes(running)[0] == 100, "POT noise rejection");
+    }
+    fv1_state_digest before{}, after{};
+    check(fv1_get_state_digest(running, &before) == FV1_OK, "POT initial digest");
+    fv1_set_pots(running, 1, 0, 0);
+    check(fv1_get_state_digest(running, &after) == FV1_OK &&
+          after.architectural_hash != before.architectural_hash, "digest includes pending POT target");
+    check(fv1_debug_begin_sample(running, 0, 0) == FV1_OK, "POT debug sample");
+    const auto latched = codes(running);
+    fv1_set_pots(running, 0, 1, 1);
+    check(fv1_advance_pots(running, tau) == FV1_ERROR_BAD_STATE, "POT advance during debug sample rejected");
+    fv1_trace trace{};
+    do {
+        check(fv1_debug_step_instruction(running, &trace) == FV1_OK, "POT debug step");
+        check(codes(running) == latched, "POT values fixed throughout sample");
+    } while (!trace.sample_finished);
+    fv1_destroy(running);
 }
 
 } // namespace
@@ -222,6 +319,7 @@ int main() {
     test_compressed_delay();
     test_saturation_and_bitwise_edges();
     test_pot_code_endpoints();
+    test_pot_filter_and_hysteresis();
     std::cout << "Phase 5C numeric/time/state boundary tests: PASS\n";
     return 0;
 }

@@ -3,6 +3,7 @@ fv1_sdk_compile_spinasm_v1
 fv1_sdk_debug_begin_sample
 fv1_sdk_debug_finish_sample
 fv1_sdk_debug_step_instruction_v1
+fv1_sdk_engine_advance_pots
 fv1_sdk_engine_analyze_program_v1
 fv1_sdk_engine_config_v1_init
 fv1_sdk_engine_create_v1
